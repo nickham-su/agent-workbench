@@ -29,6 +29,7 @@ export type PromptContextProjectorDependencies<Message> = {
   }) => Promise<{
     headMessageId: string | null;
     sessionRevision: number;
+    historyEpoch: number;
     run: ResolvedRunSnapshot;
     pendingTools: ResolvedPendingTool[];
     lastResponseTotalTokens: number | null;
@@ -86,6 +87,7 @@ export class PromptContextProjector<Message> {
     return {
       headMessageId: dynamic.headMessageId,
       sessionRevision: dynamic.sessionRevision,
+      historyEpoch: dynamic.historyEpoch,
       system,
       messages: dynamic.messages,
       ...(dynamic.interactiveInput == null ? {} : { interactiveInput: dynamic.interactiveInput }),

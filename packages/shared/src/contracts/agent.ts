@@ -47,6 +47,8 @@ export const AgentTerminalResultCodeSchema = Type.Union([
   Type.Literal("compaction_oversized_tail"),
   Type.Literal("compaction_media_requires_resend"),
   Type.Literal("compaction_pending_tools"),
+  Type.Literal("compaction_background_in_progress"),
+  Type.Literal("compaction_background_incompatible"),
   Type.Literal("compaction_failed"),
   Type.Literal("compaction_provider_unavailable"),
   Type.Literal("compaction_conflict"),
@@ -78,7 +80,7 @@ export const AGENT_TERMINAL_CODE_REGISTRY = {
   },
   manual_compaction: {
     completed: ["compaction_completed", "compaction_not_needed", "compaction_no_progress", "compaction_oversized_tail", "compaction_media_requires_resend"],
-    failed: ["compaction_pending_tools", "compaction_failed", "compaction_provider_unavailable", "compaction_conflict", "run_enqueue_failed", "run_startup_recovery_failed"],
+    failed: ["compaction_pending_tools", "compaction_background_in_progress", "compaction_background_incompatible", "compaction_failed", "compaction_provider_unavailable", "compaction_conflict", "run_enqueue_failed", "run_startup_recovery_failed"],
     cancelled: ["run_cancelled"]
   }
 } as const satisfies Record<AgentRunKind, Record<AgentTerminalRunStatus, readonly AgentTerminalResultCode[]>>;

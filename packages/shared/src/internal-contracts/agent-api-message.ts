@@ -26,6 +26,10 @@ export const AgentApiCreateStreamingAssistantRequestSchema = Type.Object({
   runId: IdSchema,
   messageId: IdSchema,
   inputBinding: Type.Optional(AgentInteractiveInputBindingSchema),
+  retry: Type.Optional(Type.Object({
+    expectedHeadMessageId: Type.Union([IdSchema, Type.Null()]),
+    expectedRevision: Type.Integer({ minimum: 0 }),
+  }, { additionalProperties: false })),
   createdAt: Type.Number()
 }, { additionalProperties: false });
 export type AgentApiCreateStreamingAssistantRequest = Static<typeof AgentApiCreateStreamingAssistantRequestSchema>;
@@ -219,14 +223,22 @@ export const AgentApiUpdateRunNoticeRequestSchema = Type.Object({
 }, { additionalProperties: false });
 export type AgentApiUpdateRunNoticeRequest = Static<typeof AgentApiUpdateRunNoticeRequestSchema>;
 
-export const AgentApiCommitCompactionResponseSchema = Type.Object({
-  result: Type.Union([Type.Literal("updated"), Type.Literal("ignored")]),
-  summaryMessageId: Type.Union([IdSchema, Type.Null()])
-}, { additionalProperties: false });
+export const AgentApiCommitCompactionResponseSchema = Type.Union([
+  Type.Object({ result: Type.Literal("updated"), summaryMessageId: IdSchema }, { additionalProperties: false }),
+  Type.Object({
+    result: Type.Union([
+      Type.Literal("ignored"), Type.Literal("coordinates_changed"), Type.Literal("invalid_candidate"),
+      Type.Literal("unsafe_boundary"), Type.Literal("run_fence_lost"), Type.Literal("projection_identity_mismatch"),
+    ]),
+    summaryMessageId: Type.Null(),
+  }, { additionalProperties: false }),
+]);
 export type AgentApiCommitCompactionResponse = Static<typeof AgentApiCommitCompactionResponseSchema>;
 
 /**
  * Worker compaction commit; manual requests atomically include terminal intent.
+ * `candidate` identifies a previously frozen, retain-tail plan. Legacy synchronous
+ * callers omit it and remain bound to their source CAS coordinates.
  */
 export const AgentApiCommitCompactionWithTerminalIntentRequestSchema = Type.Object({
   workspaceId: IdSchema,
@@ -237,6 +249,17 @@ export const AgentApiCommitCompactionWithTerminalIntentRequestSchema = Type.Obje
   expectedHeadMessageId: Type.Union([IdSchema, Type.Null()]),
   expectedRevision: Type.Integer({ minimum: 0 }),
   retainedFromMessageId: Type.Union([IdSchema, Type.Null()]),
+  candidate: Type.Optional(Type.Object({
+    cutoffMessageId: IdSchema,
+    contextRootMessageId: Type.Union([IdSchema, Type.Null()]),
+    historyEpoch: Type.Integer({ minimum: 0 }),
+    projectionIdentity: Type.Object({
+      providerId: IdSchema,
+      adapter: IdSchema,
+      modelId: IdSchema,
+      providerModelId: IdSchema,
+    }, { additionalProperties: false }),
+  }, { additionalProperties: false })),
   summaryText: Type.String({ minLength: 1 }),
   intent: Type.Optional(Type.Object({
     status: Type.Literal("completed"),
@@ -259,7 +282,7 @@ export const AgentApiConfirmCompactionCommitRequestSchema = Type.Object({
 export type AgentApiConfirmCompactionCommitRequest = Static<typeof AgentApiConfirmCompactionCommitRequestSchema>;
 
 export const AgentApiConfirmCompactionCommitResponseSchema = Type.Object({
-  outcome: Type.Union([Type.Literal("committed"), Type.Literal("not_committed")]),
+  outcome: Type.Union([Type.Literal("committed"), Type.Literal("not_committed"), Type.Literal("closed_without_artifact")]),
 }, { additionalProperties: false });
 export type AgentApiConfirmCompactionCommitResponse = Static<typeof AgentApiConfirmCompactionCommitResponseSchema>;
 

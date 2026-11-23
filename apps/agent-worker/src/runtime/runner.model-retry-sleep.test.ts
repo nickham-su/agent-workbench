@@ -10,7 +10,7 @@ type Sleep = NonNullable<Deps["modelRetrySleep"]>;
 type Notice = { retryCount: number | null; nextRetryAt: number | null };
 type RunnerTestAccess = {
   modelRetrySleepFn: Sleep;
-  toolRegistry: { listTools: () => Promise<ResolvedToolDefinition[]> };
+  toolRegistry: { listTools: (input: { promptContext: PromptContext }) => Promise<ResolvedToolDefinition[]> };
   runModelStep: (input: Record<string, unknown>) => Promise<{ aborted: boolean; availableToolNames?: ReadonlySet<string> }>;
 };
 
@@ -23,23 +23,25 @@ function fixture(deps: Deps = {}, options: {
   refreshContext?: () => Promise<PromptContext>;
   successToolCalls?: string[];
 } = {}) {
+  const context: PromptContext = { pendingTools: [], tools: [], headMessageId: null, sessionRevision: 0, historyEpoch: 0, system: "", messages: [],
+          providerReplay: [], lastResponseTotalTokens: null, uiLocale: null, workspaceRepoNames: [], externalSkills: [],
+          ...options.context };
   let calls = 0;
   let noticeCalls = 0;
   const notices: Notice[] = [];
   const requests: Array<Parameters<NonNullable<Deps["streamText"]>>[0]> = [];
   let contextReads = 0;
   let assistantCreates = 0;
-  let assistantReplacements = 0;
+  let assistantDiscards = 0;
   const backend = {
     async createStreamingAssistant() { assistantCreates++; return { result: "created" }; },
     async flushAssistantParts() { return { result: "updated" }; },
     async completeTerminalAssistant() { return { result: "updated" }; },
     async completeAssistant() { return { result: "updated" }; },
-    async replaceStreamingAssistant() { assistantReplacements++; return { result: "updated" }; },
+    async discardStreamingAssistant() { assistantDiscards++; return { result: "updated" }; },
     async getPromptContext() {
       contextReads++;
-      assert.ok(options.refreshContext, "retry without subtask must not query PromptContext");
-      return options.refreshContext();
+      return options.refreshContext ? options.refreshContext() : context;
     },
     async updateRunNotice(notice: Notice) {
       if (options.failNoticeOnce && noticeCalls++ === 0) {
@@ -74,12 +76,13 @@ function fixture(deps: Deps = {}, options: {
     }
   );
   const access = runner as unknown as RunnerTestAccess;
-  access.toolRegistry.listTools = async () => options.tools ?? [];
+  access.toolRegistry.listTools = async ({ promptContext }: { promptContext: PromptContext }) => options.refreshContext && promptContext !== context
+    ? promptContext.tools.map(tool => ({ ...tool, source: "builtin" as const })) : options.tools ?? [];
   return {
     get calls() { return calls; }, notices,
     requests,
     get contextReads() { return contextReads; },
-    get assistantCreates() { return assistantCreates; }, get assistantReplacements() { return assistantReplacements; },
+    get assistantCreates() { return assistantCreates; }, get assistantDiscards() { return assistantDiscards; },
     // 单独验证默认等待器，避免对带流与 I/O 的 runModelStep 全局替换时钟；不导出生产内部 helper。
     defaultSleep: access.modelRetrySleepFn,
     invoke(signal: AbortSignal, retries = 1) {
@@ -92,9 +95,7 @@ function fixture(deps: Deps = {}, options: {
         },
         run: { workspaceId: "ws", sessionId: "session", runId: "run", workspacePath: process.cwd(),
           workspaceRepoDirNames: [], inputText: "hello" },
-        context: { pendingTools: [], tools: [], headMessageId: null, sessionRevision: 0, system: "", messages: [],
-          providerReplay: [], lastResponseTotalTokens: null, uiLocale: null, workspaceRepoNames: [], externalSkills: [],
-          ...options.context },
+        context,
         contextPreparationMs: options.contextPreparationMs === undefined ? 0 : options.contextPreparationMs,
         step: 1, signal, repeatedToolCallCounter: new Map(),
       });
@@ -213,7 +214,7 @@ test("模型退避与控制面等待注入互不替代", async () => {
   assert.deepEqual(controlDelays, [100]);
 });
 
-test("subtask 重试只刷新候选描述，保留消息、replay、工具/schema 和执行快照", async () => {
+test("subtask 重试重建当前消息、replay 和工具快照", async () => {
   const tools: ResolvedToolDefinition[] = [
     { name: "subtask", description: "Available agents: A, B", inputSchema: { type: "object" }, source: "builtin" },
     { name: "read", description: "Read base", inputSchema: { type: "object" }, source: "builtin" },
@@ -227,8 +228,8 @@ test("subtask 重试只刷新候选描述，保留消息、replay、工具/schem
   const adapterRegistry = { resolve: () => ({
     prepareInvocation(input: { messages: unknown[]; history: unknown; providerOptions: unknown }) {
       prepared++;
-      assert.equal(input.messages, messages);
-      assert.equal(input.history, providerReplay);
+      assert.equal(input.messages === messages, prepared === 1);
+      assert.equal(input.history === providerReplay, prepared === 1);
       return { messages: input.messages, providerOptions: input.providerOptions, attemptContext };
     },
     createAttempt(input: unknown) {
@@ -248,30 +249,27 @@ test("subtask 重试只刷新候选描述，保留消息、replay、工具/schem
         { name: "subtask", description: ++refreshes === 1 ? "Available agents: A" : "No agents are currently available", inputSchema: { type: "string" } },
         { name: "injected", description: "not part of this turn", inputSchema: {} },
       ],
-      headMessageId: "changed", sessionRevision: 99, system: "changed system", messages: [],
+      headMessageId: "changed", sessionRevision: 99, historyEpoch: 0, system: "changed system", messages: [],
       providerReplay: [], lastResponseTotalTokens: null, uiLocale: null, workspaceRepoNames: [], externalSkills: [],
     }),
   });
   const result = await runner.invoke(new AbortController().signal, 2);
   assert.equal(result.aborted, false);
   assert.equal(runner.contextReads, 2);
-  assert.equal(prepared, 1, "conversation-state preparation must not rerun on retries");
+  assert.equal(prepared, 3);
   assert.equal(attempts, 3);
-  assert.equal(runner.assistantCreates, 1);
-  assert.equal(runner.assistantReplacements, 0, "description refresh must not change Assistant boundaries");
+  assert.equal(runner.assistantCreates, 3);
+  assert.equal(runner.assistantDiscards, 2);
   assert.equal(runner.requests[0]?.tools?.subtask?.description, "Available agents: A, B");
   assert.deepEqual(runner.requests.map((request) => request.tools?.subtask?.description), [
     "Available agents: A, B", "Available agents: A", "No agents are currently available",
   ]);
   for (const request of runner.requests.slice(1)) {
-    assert.equal(request.system, "original system");
-    assert.deepEqual(request.messages, messages);
-    assert.equal(request.providerOptions, runner.requests[0]?.providerOptions);
-    assert.deepEqual(Object.keys(request.tools ?? {}), ["subtask", "read"]);
-    assert.equal(request.tools?.read, runner.requests[0]?.tools?.read);
-    assert.equal(request.tools?.subtask?.inputSchema, runner.requests[0]?.tools?.subtask?.inputSchema);
+    assert.equal(request.system, "changed system");
+    assert.deepEqual(request.messages, []);
+    assert.deepEqual(Object.keys(request.tools ?? {}), ["subtask", "injected"]);
   }
-  assert.deepEqual([...(result.availableToolNames ?? [])], ["subtask", "read"]);
+  assert.deepEqual([...(result.availableToolNames ?? [])], ["subtask", "injected"]);
   assert.equal(tools[0]?.description, "Available agents: A, B");
 });
 
@@ -285,16 +283,6 @@ test("subtask 重试刷新失败属于本地错误，不继续重试 Provider", 
   assert.equal(runner.calls, 1);
   assert.equal(runner.contextReads, 1);
 });
-
-test("subtask 重试刷新缺失描述时拒绝发送旧候选列表", async () => {
-  const runner = fixture({ modelRetrySleep: async () => true }, {
-    tools: [{ name: "subtask", description: "Available agents: A", inputSchema: {}, source: "builtin" }],
-    refreshContext: async () => ({ tools: [] } as unknown as PromptContext),
-  });
-  await assert.rejects(runner.invoke(new AbortController().signal, 3), /subtask tool description is unavailable/);
-  assert.equal(runner.calls, 1);
-});
-
 
 test("准备计时分段累加，排除 Assistant 写入与退避，共享准备仅归属首次 attempt", async () => {
   const clock = [10, 30, 1000, 1005, 10000, 10007];
@@ -388,9 +376,12 @@ for (const scenario of ["direct", "pending_tools", "compaction_committed", "comp
       });
       const access = runner as any;
       access.shouldAutoCompact = () => scenario.startsWith("compaction") && ++shouldCompactCalls === 1;
-      access.executeCompaction = async () => {
-        monotonic += 5000;
-        return scenario === "compaction_committed" ? { kind: "committed" } : { kind: "skipped", reason: "below_threshold" };
+      access.maybeApplyReadyCompaction = async (_profile: unknown, _run: unknown, context: PromptContext, _signal: AbortSignal, reload: () => Promise<PromptContext>) => {
+        if (compactionScenario && reads === 2) {
+          monotonic += 5000;
+          return reload();
+        }
+        return context;
       };
       access.executePendingTools = async () => { monotonic += 5000; return { paused: false }; };
       let modelCalls = 0;

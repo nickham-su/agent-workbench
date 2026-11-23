@@ -22,9 +22,10 @@ import {
   AgentSessionLatestTodolistResponseSchema,
   ErrorResponseSchema
 } from "@agent-workbench/shared/internal-contracts/agent-api-session";
+import { AgentRunStatusQuerySchema, AgentRunStatusResponseSchema } from "@agent-workbench/shared";
 import { HttpError } from "../../../app/errors.js";
 import type { AgentPeripheralRouteDependencies } from "./agent-route-types.js";
-import { assertInternalToken, assertOnlyAllowedBodyKeys, assertPluginCaller, AGENT_PRIMARY_SESSION_CREATE_BODY_KEYS, AGENT_PRIMARY_SESSION_FORK_BODY_KEYS } from "./agent-route-auth.js";
+import { assertInternalToken, assertOnlyAllowedBodyKeys, assertPluginCaller, assertStrictRunStatusRequest, AGENT_PRIMARY_SESSION_CREATE_BODY_KEYS, AGENT_PRIMARY_SESSION_FORK_BODY_KEYS } from "./agent-route-auth.js";
 
 export async function registerAgentPeripheralRoutes(app: FastifyInstance, dependencies: AgentPeripheralRouteDependencies) {
   app.post(
@@ -242,6 +243,31 @@ export async function registerAgentPeripheralRoutes(app: FastifyInstance, depend
       });
       return reply.code(201).send(result);
     }
+  );
+
+  app.get(
+    "/api/internal/agent/sessions/:sessionId/runs/:runId",
+    {
+      schema: {
+        tags: ["agent"],
+        params: Type.Object({
+          sessionId: Type.String({ minLength: 1 }),
+          runId: Type.String({ minLength: 1 }),
+        }, { additionalProperties: false }),
+        querystring: AgentRunStatusQuerySchema,
+        response: { 200: AgentRunStatusResponseSchema, 400: ErrorResponseSchema, 401: ErrorResponseSchema, 404: ErrorResponseSchema, 409: ErrorResponseSchema },
+      },
+      preValidation: async (req) => {
+        assertInternalToken(req, dependencies.internalToken);
+        assertPluginCaller(req, "feishu");
+        assertStrictRunStatusRequest(req);
+      },
+    },
+    async (req) => {
+      const { sessionId, runId } = req.params as { sessionId: string; runId: string };
+      const { workspaceId } = req.query as { workspaceId: string };
+      return dependencies.service.getRunStatus({ workspaceId, sessionId, runId });
+    },
   );
 
   app.get(

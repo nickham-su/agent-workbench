@@ -6,19 +6,15 @@ import { validateCompactionSource } from "./source-block-invariants.js";
 import { materializeSummaryInputBlocks } from "./summary-input-materializer.js";
 import {
   COMPACTION_KEEP_RECENT_TOKENS,
-  COMPACTION_MODE_POLICIES,
   CompactionPlanningError,
   PRIMARY_MATERIALIZER_VERSION,
   SUMMARY_INPUT_MATERIALIZER_VERSION,
   normalizedProviderModelId,
-  type CompactionMode,
   type CompactionPlanResult,
   type CompactionProfileFingerprint,
   type CompactionSource,
   type PrimaryMaterializedBlock,
 } from "./types.js";
-
-export { COMPACTION_MODE_POLICIES } from "./types.js";
 
 function stableJson(value: unknown): string {
   if (value === null || typeof value === "boolean" || typeof value === "string") return JSON.stringify(value);
@@ -71,8 +67,7 @@ function createPlanId() {
  * Pure A/B planner. It consumes one API source snapshot, does not fetch files,
  * call Providers, read history, or freeze Provider wire messages.
  */
-export function planCompaction(input: { source: CompactionSource; profile: ExecutionProfile; mode: CompactionMode }): CompactionPlanResult {
-  const { source, profile } = input;
+export function planCompaction({ source, profile }: { source: CompactionSource; profile: ExecutionProfile }): CompactionPlanResult {
   if (source.pendingBoundary != null) {
     return { kind: "blocked", reason: "pending_tool_execution", pendingBoundary: source.pendingBoundary };
   }
@@ -121,18 +116,15 @@ export function planCompaction(input: { source: CompactionSource; profile: Execu
   }));
   const estimatedBeforeCost = estimated.reduce((sum, block) => sum + block.estimatedTokens, 0);
   const estimatedPrefixCost = prefix.reduce((sum, block) => sum + block.estimatedTokens, 0);
-  const policy = COMPACTION_MODE_POLICIES[input.mode];
   return {
     kind: "planned",
     plan: {
       version: 1,
       planId: createPlanId(),
-      mode: input.mode,
       estimatorVersion: ESTIMATOR_VERSION,
       primaryMaterializerVersion: PRIMARY_MATERIALIZER_VERSION,
       summaryInputMaterializerVersion: SUMMARY_INPUT_MATERIALIZER_VERSION,
       profileFingerprint: computeCompactionProfileFingerprint(profile),
-      modePolicy: policy,
       expectedHeadMessageId: source.headMessageId,
       expectedRevision: source.sessionRevision,
       resolvedSourceBlockIds: source.blocks.map((block) => block.sourceMessageId),

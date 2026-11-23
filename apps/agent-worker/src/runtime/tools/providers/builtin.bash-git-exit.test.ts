@@ -27,7 +27,7 @@ async function fixture(t: TestContext) {
     pendingTool: { toolExecutionId: "tool-fixture", callPartId: "part-fixture", assistantMessageId: "message-fixture", status: "queued", toolName: "bash", toolCallId: "call-fixture", args: {} },
     signal: new AbortController().signal,
     apiClient,
-    promptContext: { headMessageId: null, sessionRevision: 0, system: "", messages: [], tools: [], pendingTools: [], lastResponseTotalTokens: null, uiLocale: null, externalSkills: [], workspaceRepoNames: [] } as PromptContext,
+    promptContext: { headMessageId: null, sessionRevision: 0, historyEpoch: 0, system: "", messages: [], tools: [], pendingTools: [], lastResponseTotalTokens: null, uiLocale: null, externalSkills: [], workspaceRepoNames: [] } as PromptContext,
     processNestedRun: async () => undefined,
     updateToolExecution: async () => undefined,
     nowMs: () => Date.now(),

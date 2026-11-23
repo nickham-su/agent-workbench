@@ -9,7 +9,7 @@ import { createMoonshotAI } from "@ai-sdk/moonshotai";
 import { createDeepSeek } from "@ai-sdk/deepseek";
 import { streamText, type LanguageModel, type ModelMessage } from "ai";
 import type { streamText as streamTextType } from "ai";
-import type { AgentApiPromptContextResponse } from "@agent-workbench/shared/internal-contracts/agent-api";
+import type { AgentApiCreateStreamingAssistantRequest, AgentApiPromptContextResponse } from "@agent-workbench/shared/internal-contracts/agent-api";
 import type { ExecutionProfile } from "./apiClient.js";
 import { AgentRunner, materializePromptAttachments, projectAssistantDebugRecordForTest } from "./runner.js";
 import { chatEndpointDigest } from "./providers/conversation-state/endpoint-identity.js";
@@ -543,6 +543,40 @@ for (const provider of [
   }));
 }
 
+function imageRetryFixture(messages: Input["messages"], providerReplay: AgentApiPromptContextResponse["providerReplay"] = []) {
+  const context: AgentApiPromptContextResponse = {
+    messages, providerReplay, pendingTools: [], tools: [], system: "", headMessageId: "history-head", sessionRevision: 0,
+    historyEpoch: 0, lastResponseTotalTokens: null, uiLocale: null, workspaceRepoNames: [], externalSkills: [],
+  };
+  // The failed Assistant is no longer the head; its creation and discard both advanced revision.
+  const afterDiscard = { ...context, sessionRevision: context.sessionRevision + 2 };
+  let firstAssistantId: string | undefined;
+  let discarded = false;
+  let reread = false;
+  return { context, api: {
+    async createStreamingAssistant({ messageId, retry }: AgentApiCreateStreamingAssistantRequest) {
+      if (firstAssistantId === undefined) {
+        firstAssistantId = messageId;
+      } else {
+        assert.ok(reread, "retry begin uses the context reloaded after discard");
+        assert.notEqual(messageId, firstAssistantId);
+        assert.deepEqual(retry, { expectedHeadMessageId: afterDiscard.headMessageId, expectedRevision: afterDiscard.sessionRevision });
+      }
+      return { result: "updated" };
+    },
+    async discardStreamingAssistant({ messageId }: { messageId: string }) {
+      assert.equal(messageId, firstAssistantId);
+      discarded = true;
+      return { result: "updated" };
+    },
+    async getPromptContext() {
+      assert.ok(discarded, "the failed Assistant must not appear in the retry context");
+      reread = true;
+      return afterDiscard;
+    },
+  } };
+}
+
 for (const provider of [
   { npm: "@ai-sdk/moonshotai", model: "kimi-k2.6" },
   { npm: "@ai-sdk/deepseek", model: "deepseek-reasoner" },
@@ -581,13 +615,13 @@ for (const provider of [
           return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`,
             { status: 200, headers: { "content-type": "text/event-stream" } });
         };
+        const retry = imageRetryFixture(originalMessages, reasoningHistory(profile, [1, 3, 5]));
         const runner = new AgentRunner({
-          async createStreamingAssistant() { return { result: "updated" }; },
+          ...retry.api,
           async flushAssistantParts() { return { result: "updated" }; },
           async completeAssistant() { return { result: "updated" }; },
           async completeTerminalAssistant() { return { result: "updated" }; },
           async updateRunNotice() { return { result: "updated" }; },
-          async replaceStreamingAssistant() { return { result: "updated" }; },
         } as any, {} as any, { info() {}, warn() {}, error() {} }, 1, {
           modelRetrySleep: async (ms, signal) => {
             assert.ok(signal instanceof AbortSignal);
@@ -611,8 +645,7 @@ for (const provider of [
         const execute = (runner as any).runModelStep({ profile,
           run: { workspaceId: "ws", sessionId: "session", runId: "run", workspacePath,
             workspaceRepoDirNames: [], inputText: "inspect" },
-          context: { pendingTools: [], tools: [], system: "", headMessageId: null, sessionRevision: 0,
-            messages: originalMessages, providerReplay: reasoningHistory(profile, [1, 3, 5]) },
+          context: retry.context,
           step: 1, signal: new AbortController().signal, repeatedToolCallCounter: new Map(),
         });
         await execute;
@@ -669,13 +702,13 @@ test("Runner reopens persisted tool image after remote error; read rejections us
       const imagePath = path.join(workspacePath, "screens/a.png");
       await fs.rm(imagePath, { force: true });
       await fs.writeFile(imagePath, png);
+      const retry = imageRetryFixture([{ role: "user", content: "look" }, assistant, toolResults]);
       const runner = new AgentRunner({
-        async createStreamingAssistant() { return { result: "updated" }; },
+        ...retry.api,
         async flushAssistantParts() { return { result: "updated" }; },
         async completeAssistant() { return { result: "updated" }; },
         async completeTerminalAssistant() { return { result: "updated" }; },
         async updateRunNotice() { return { result: "updated" }; },
-        async replaceStreamingAssistant() { return { result: "updated" }; },
       } as any, {} as any, { info() {}, warn() {}, error() {} }, 1, {
         streamText: ((request: { messages: ModelMessage[] }) => {
           requests.push(request);
@@ -703,8 +736,7 @@ test("Runner reopens persisted tool image after remote error; read rejections us
         profile: { model: { id: "gpt-4o-mini" }, provider: { npm: "@ai-sdk/openai", options: { apiKey: "fixture" } },
           agent: { tools: [], pluginTools: [], mcpServers: [] }, runtime: { modelRequestMaxRetries: 1, modelRequestRetryBackoffMaxMs: 50 } },
         run: { workspaceId: "ws", workspacePath, sessionId: "session", runId: "run", workspaceRepoDirNames: [], inputText: "look" },
-        context: { messages: [{ role: "user", content: "look" }, assistant, toolResults], pendingTools: [],
-          providerReplay: [], tools: [], system: "", sessionRevision: 0, headMessageId: null },
+        context: retry.context,
         step: 1, signal: new AbortController().signal, repeatedToolCallCounter: new Map(),
       });
       await execute;

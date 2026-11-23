@@ -33,7 +33,7 @@ export type AgentPeripheralRouteDependencies = InternalRouteDependencies & {
     "getAgentMcpSettingsFromWorker" | "getPluginRuntimeSnapshotsFromWorker" | "checkChannelSenderAllowlist" |
     "createPrimarySession" | "sendMessage" | "listRecentSessions" | "listRecentWorkspaces" |
     "getRunFinalText" | "listAvailableAgents" | "getLastAssistantText" |
-    "getLatestTodolistToolExecution" | "getMessageRunState">;
+    "getLatestTodolistToolExecution" | "getMessageRunState" | "getRunStatus">;
   runtime: AgentRuntimePort;
   pluginHost?: AgentPluginHostClient | null;
 };

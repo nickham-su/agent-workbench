@@ -62,6 +62,7 @@ function createPromptContext(tools: PromptContext["tools"]): PromptContext {
     tools,
     headMessageId: null,
     sessionRevision: 0,
+    historyEpoch: 0,
     system: "",
     messages: [],
     lastResponseTotalTokens: null,

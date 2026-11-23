@@ -43,7 +43,6 @@ type LoopResponse = { toolCallCount: number; responseTotalTokens?: number | null
 function loopHarness(options: {
   interactive: boolean;
   responses: Array<LoopResponse | Error>;
-  compactionKind?: "committed" | "skipped";
   cancelDuringTools?: boolean;
 }) {
   const events: string[] = [];
@@ -73,10 +72,10 @@ function loopHarness(options: {
     if (options.cancelDuringTools) controller.abort();
     return { paused: false };
   };
-  (runner as any).executeCompaction = async () => {
+  (runner as any).startBackgroundCompaction = async () => {
     assert.equal(pendingToolBatches, 0, "tool calls must close before compaction");
     events.push("compact");
-    return { kind: options.compactionKind ?? "skipped", reason: "not_needed" };
+    return false;
   };
   const processRun = (recovering = false) => processRunForTest(runner, {
     workspaceId: "w", sessionId: "s", runId: "run", workspacePath: process.cwd(), workspaceRepoDirNames: [],
@@ -100,7 +99,7 @@ for (const interactive of [false, true]) {
     const f = loopHarness({ interactive, responses: [
       { toolCallCount: 0, responseTotalTokens: 99_999 },
       { toolCallCount: 1, responseTotalTokens: 80_000 }, { toolCallCount: 0, responseTotalTokens: 99_999 },
-    ], compactionKind: "committed" });
+    ] });
     await f.process();
     assert.deepEqual(f.events, ["model", "completed"]);
     await f.process();

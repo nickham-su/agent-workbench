@@ -65,7 +65,7 @@ function createPreforkContext(
     signal,
     apiClient: apiClient as unknown as AgentApiClient,
     promptContext: {
-      headMessageId: null, sessionRevision: 0, system: "", messages: [], tools: [],
+      headMessageId: null, sessionRevision: 0, historyEpoch: 0, system: "", messages: [], tools: [],
       pendingTools: [], lastResponseTotalTokens: null, uiLocale, workspaceRepoNames: [], externalSkills: [],
     },
     processNestedRun: async () => undefined,
@@ -175,7 +175,7 @@ test("subtask prefork summary 透传 messages-context.system 到 one-shot 调用
       },
     },
     promptContext: {
-      headMessageId: null, sessionRevision: 0, system: "", messages: [], tools: [],
+      headMessageId: null, sessionRevision: 0, historyEpoch: 0, system: "", messages: [], tools: [],
       pendingTools: [], lastResponseTotalTokens: null, uiLocale: null, workspaceRepoNames: [], externalSkills: [],
     },
     processNestedRun: async () => {},

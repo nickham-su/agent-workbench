@@ -44,7 +44,8 @@ function backend() {
       completed.push(request.messageId); executions += request.executions.length;
       return { result: "updated" };
     },
-    async replaceStreamingAssistant() { return { result: "updated" }; },
+    async discardStreamingAssistant() { return { result: "updated" }; },
+    async getPromptContext() { return context([{ role: "user", content: "hello" }]); },
     async updateRunNotice() { return { result: "updated" }; },
     async getPluginRuntimeSnapshots() { return { plugins: [] }; },
   };
@@ -155,7 +156,7 @@ test("Moonshot Runner + actual SDK mock: flushed provenance feeds next request; 
   }
 });
 
-test("Moonshot Runner retry replaces failed Parts and pairs analytics per network Attempt", async () => {
+test("Moonshot Runner retry supersedes the failed attempt and pairs analytics per network Attempt", async () => {
   const api = backend();
   const signals: Array<{ eventType: string; payload: Record<string, unknown> }> = [];
   const retryDelays: number[] = [];

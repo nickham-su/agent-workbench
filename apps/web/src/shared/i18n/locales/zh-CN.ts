@@ -354,6 +354,8 @@ export default {
       compaction_no_progress: "压缩不会产生有效收益",
       compaction_oversized_tail: "最新上下文过大，无法安全保留尾部",
       compaction_media_requires_resend: "压缩需要重新发送媒体内容",
+      compaction_background_in_progress: "本次未压缩：后台压缩仍在进行",
+      compaction_background_incompatible: "本次未压缩：后台摘要与当前设置不相容",
       compaction_pending_tools: "请等待正在执行的工具完成后再压缩",
       compaction_failed: "上下文压缩失败",
       compaction_provider_unavailable: "摘要模型暂时不可用，请稍后重试",

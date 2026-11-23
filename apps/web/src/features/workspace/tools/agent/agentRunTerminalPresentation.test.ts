@@ -6,7 +6,7 @@ import { agentRunTerminalMessageKey, isSilentAgentRunTerminal } from "./agentRun
 const codes: AgentTerminalResultCode[] = [
   "run_completed", "subtask_completed", "compaction_completed", "compaction_not_needed",
   "compaction_no_progress", "compaction_oversized_tail", "compaction_media_requires_resend",
-  "compaction_pending_tools", "compaction_failed", "compaction_provider_unavailable",
+  "compaction_background_in_progress", "compaction_background_incompatible", "compaction_pending_tools", "compaction_failed", "compaction_provider_unavailable",
   "compaction_conflict", "context_limit_recovery_exhausted", "context_limit_media_requires_resend",
   "run_provider_bad_request", "run_provider_unauthorized", "run_provider_not_found", "run_provider_unsupported",
   "run_cancelled", "run_enqueue_failed", "run_failed", "run_startup_recovery_failed", "subtask_failed",

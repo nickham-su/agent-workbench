@@ -52,7 +52,7 @@ function businessData(db: Database.Database) {
   const tables = ["workspaces", "agent_session", "agent_attachment", "agent_message", "agent_message_part", "agent_run", "agent_tool_execution",
     "agent_client_request", "session_run_state", "agent_archived_text_fts", "agent_text_part_fts_map", "scheduled_agent_task", "scheduled_agent_execution"];
   return tables.map((table) => ({ table, rows: (db.prepare(`select * from ${table} order by rowid`).all() as Record<string, unknown>[])
-    .map(({ visibility: _visibility, model_request_error_json: _modelRequestError, interactive_queue_enabled: _interactiveQueue, ...row }) => row) }));
+    .map(({ visibility: _visibility, model_request_error_json: _modelRequestError, interactive_queue_enabled: _interactiveQueue, history_epoch: _epoch, compaction_commit_fingerprint: _fingerprint, ...row }) => row) }));
 }
 function actualStates(db: Database.Database) {
   return db.prepare("select workspace_id as workspaceId, session_id as sessionId, visible, updated_at as updatedAt from workspace_session_tab_state order by workspace_id,session_id").all();
@@ -93,7 +93,7 @@ test("fresh and upgraded v24 have identical physical columns/constraints and reo
     assert.deepEqual(fresh.prepare("pragma table_info(agent_session)").all(), upgraded.prepare("pragma table_info(agent_session)").all());
     for (const db of [fresh, upgraded]) {
       const columns = db.prepare("pragma table_info(agent_session)").all() as {name:string}[];
-      assert.deepEqual(columns.slice(-2).map((c) => c.name), ["updated_at", "visibility"]);
+      assert.deepEqual(columns.slice(-3).map((c) => c.name), ["updated_at", "visibility", "history_epoch"]);
       assert.doesNotThrow(() => assertAgentSchemaSupported(db));
       db.exec("insert into workspaces(id,dir_name,title,path,created_at,updated_at) values ('probe','probe','probe','/fixture/probe',1,1)");
       createMessageSession(db, { id: "probe", workspaceId: "probe", title: "probe", kind: "primary", createdAt: 1 });

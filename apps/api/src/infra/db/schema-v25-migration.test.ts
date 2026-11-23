@@ -36,7 +36,7 @@ function v25(pending = 0) {
 function history(db: Database.Database) {
   return ["workspaces", "agent_session", "workspace_session_tab_state", "agent_message", "agent_message_part", "agent_run", "agent_client_request", "session_run_state", "agent_archived_text_fts", "agent_text_part_fts_map"].map(table => ({
     table, rows: (db.prepare(`select * from ${table} order by rowid`).all() as Record<string, unknown>[])
-      .map(({ interactive_queue_enabled: _added, ...row }) => row)
+      .map(({ interactive_queue_enabled: _added, history_epoch: _epoch, compaction_commit_fingerprint: _fingerprint, ...row }) => row)
   }));
 }
 function schemaSnapshot(db: Database.Database) {

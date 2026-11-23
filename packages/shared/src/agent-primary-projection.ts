@@ -40,6 +40,31 @@ export function isOfficialOpenAiResponsesPrimaryProfile(profile: PrimaryProjecti
   return profile.provider.npm === "@ai-sdk/openai";
 }
 
+export type PrimaryProjectionIdentity = {
+  providerId: string;
+  adapter: string;
+  modelId: string;
+  providerModelId: string;
+};
+
+export function primaryProjectionAdapterIdentity(profile: PrimaryProjectionProfile) {
+  return `${profile.provider.npm}:${isOfficialOpenAiResponsesPrimaryProfile(profile) ? "responses" : "default"}`;
+}
+
+export function primaryProjectionIdentity(profile: PrimaryProjectionProfile): PrimaryProjectionIdentity {
+  return {
+    providerId: profile.provider.id,
+    adapter: primaryProjectionAdapterIdentity(profile),
+    modelId: profile.model.id,
+    providerModelId: primaryProjectionModelId(profile),
+  };
+}
+
+export function samePrimaryProjectionIdentity(left: PrimaryProjectionIdentity, right: PrimaryProjectionIdentity) {
+  return left.providerId === right.providerId && left.adapter === right.adapter
+    && left.modelId === right.modelId && left.providerModelId === right.providerModelId;
+}
+
 export function isPrimaryReplayCompatible(input: {
   replay: PrimaryReplayProjectionDescriptor | undefined;
   profile: PrimaryProjectionProfile;

@@ -339,6 +339,7 @@ const compactionSourceResponse: AgentApiCompactionSourceResponse = {
   headMessageId: "MESSAGE",
   contextRootMessageId: "COMPACTION_MESSAGE",
   sessionRevision: 2,
+  historyEpoch: 0,
   uiLocale: null,
   oneShotSystem: "",
   pendingBoundary: null,
@@ -1077,7 +1078,7 @@ test("malformed and schema-invalid successful responses use safe invalid-respons
   );
 });
 
-test("409 conflict remains ApiConflictError even if its response body is pending", async () => {
+test("assistant creation 409 remains ApiConflictError even if its response body is pending", async () => {
   const fixture = await startTestServer(() => ({
     status: 409,
     body: {
@@ -1090,8 +1091,8 @@ test("409 conflict remains ApiConflictError even if its response body is pending
   const client = createShortTimeoutClient(fixture.origin);
   await assert.rejects(
     () =>
-      client.commitCompactionWithTerminalIntent({
-        ...compactInput,
+      client.createStreamingAssistant({
+        ...createAssistantInput,
         workspaceId: "WORKSPACE_SECRET",
         sessionId: "SESSION_SECRET",
         runId: "RUN_SECRET",
@@ -1317,24 +1318,29 @@ test("compact strict and warn preserve the success schema boundary", async () =>
       error.stage === "schema",
   );
 
-  const warnings: string[] = [];
-  const warnOrigin = await startServer(() => ({
-    status: 200,
-    body: invalidResponse,
-  }));
+  const replies = [
+    invalidResponse,
+    { result: "updated", summaryMessageId: null },
+    { result: "ignored", summaryMessageId: compactInput.messageId },
+    { result: "updated", summaryMessageId: "other-message" },
+    { result: "ignored", summaryMessageId: null },
+    compactResponse,
+  ];
+  const warnOrigin = await startServer(() => ({ status: 200, body: replies.shift() }));
   const warnClient = new AgentApiClient({
     apiOrigin: warnOrigin,
     internalToken: "TOKEN",
     internalRpcTimeoutMs: 15_000,
     responseValidation: "warn",
-    logger: { warn: (message: string) => warnings.push(message) },
   });
-  const parsed = await warnClient.commitCompactionWithTerminalIntent(compactInput);
-  assert.deepEqual(parsed, invalidResponse);
-  assert.equal(warnings.length, 1);
-  assert.match(warnings[0] || "", /endpoint=.*messages\/compaction/);
-  assert.equal(warnings[0]?.includes("TOKEN"), false);
-  assert.equal(warnings[0]?.includes("SUMMARY"), false);
+  for (let i = 0; i < 4; i++) {
+    await assert.rejects(
+      () => warnClient.commitCompactionWithTerminalIntent(compactInput),
+      (error: unknown) => error instanceof InternalRpcInvalidResponseError && error.stage === "schema",
+    );
+  }
+  assert.deepEqual(await warnClient.commitCompactionWithTerminalIntent(compactInput), { result: "ignored", summaryMessageId: null });
+  assert.deepEqual(await warnClient.commitCompactionWithTerminalIntent(compactInput), compactResponse);
 
   const malformedOrigin = await startServer(() => ({
     status: 200,
@@ -1375,22 +1381,26 @@ test("compact strict and warn preserve the success schema boundary", async () =>
   );
 });
 
-test("compact maps both 409 response bodies to ApiConflictError without inspecting code", async () => {
-  for (const body of [
-    { message: "session head conflict" },
-    { message: "session head conflict", code: "conflict_head:17" },
-  ]) {
-    const origin = await startServer(() => ({ status: 409, body }));
-    const client = new AgentApiClient({
-      apiOrigin: origin,
-      internalToken: "TOKEN",
-      internalRpcTimeoutMs: 15_000,
-      });
+test("compact maps only authoritative session-head 409 to ApiConflictError", async () => {
+  for (const code of ["SESSION_HEAD_CONFLICT", "compaction_conflict", "retained_anchor_invalid", undefined]) {
+    const origin = await startServer(() => ({ status: 409, body: { code } }));
+    const client = new AgentApiClient({ apiOrigin: origin, internalToken: "TOKEN", internalRpcTimeoutMs: 15_000 });
     await assert.rejects(
       () => client.commitCompactionWithTerminalIntent(compactInput),
-      ApiConflictError,
+      (error: unknown) => code === "SESSION_HEAD_CONFLICT" ? error instanceof ApiConflictError
+        : error instanceof InternalRpcHttpError && error.status === 409 && error.apiCode === code,
     );
   }
+});
+
+test("compact 409 without a readable error body cannot authorize replanning", async () => {
+  const fixture = await startTestServer(() => ({ status: 409, body: { code: "SESSION_HEAD_CONFLICT" }, end: false }));
+  const client = createShortTimeoutClient(fixture.origin);
+  await assert.rejects(
+    () => client.commitCompactionWithTerminalIntent(compactInput),
+    (error: unknown) => error instanceof InternalRpcHttpError && error.status === 409 && error.apiCode === undefined,
+  );
+  assert.equal(fixture.attempts.length, 1);
 });
 
 test("subtask methods use shared endpoints, forward typed bodies, and validate each success shape", async () => {
@@ -1668,6 +1678,7 @@ const validExecutionProfileResponse = {
 const validPromptContextResponse = {
   headMessageId: null,
   sessionRevision: 0,
+  historyEpoch: 0,
   system: "system prompt",
   messages: [
     { role: "user", content: [{ type: "text", text: "dynamic message" }] },
@@ -2466,3 +2477,58 @@ for (const method of ["prepareInteractiveInput", "injectInteractiveInput", "comp
     await assert.rejects(() => invoke(warnClient), InternalRpcInvalidResponseError);
   });
 }
+
+test("compaction confirmation is strict in warn mode and only deferred confirmation suppresses read replay", async () => {
+  let body: unknown = { outcome: "not_committed" };
+  let failures = 0;
+  const server = await startTestServer(() => failures-- > 0 ? { status: 503 } : { status: 200, body });
+  const client = new AgentApiClient({ apiOrigin: server.origin, internalToken: "fixture", internalRpcTimeoutMs: 1_000, responseValidation: "warn",
+    sleepFn: async () => {}, logger: { warn() {} } });
+  const { createdAt: _, ...request } = createAssistantInput;
+  for (const invalid of [{}, { outcome: "unrecognized" }, { outcome: "committed", extra: true }, null]) {
+    body = invalid;
+    await assert.rejects(client.confirmCompactionCommit(request, { singleAttempt: true }), InternalRpcInvalidResponseError);
+  }
+  for (const outcome of ["committed", "closed_without_artifact", "not_committed"]) {
+    body = { outcome };
+    assert.deepEqual(await client.confirmCompactionCommit(request, { singleAttempt: true }), body);
+  }
+  const attempts = server.attempts.length;
+  failures = 1;
+  await assert.rejects(client.confirmCompactionCommit(request, { singleAttempt: true }),
+    (error: unknown) => error instanceof InternalRpcHttpError && error.status === 503);
+  assert.equal(server.attempts.length, attempts + 1);
+  failures = 1;
+  assert.deepEqual(await client.confirmCompactionCommit(request), { outcome: "not_committed" });
+  assert.equal(server.attempts.length, attempts + 3);
+});
+
+test("retry begin validates the assistant receipt and discard requires a fenced result even in warn mode", async () => {
+  const request = { ...createAssistantInput, retry: { expectedHeadMessageId: "HEAD", expectedRevision: 9 } };
+  const message = { ...assistantMessage, previousMessageId: "HEAD", updatedRevision: 10 };
+  let body: unknown = { message };
+  const server = await startTestServer(() => ({ status: 200, body }));
+  const client = new AgentApiClient({ apiOrigin: server.origin, internalToken: "fixture", internalRpcTimeoutMs: 1_000, responseValidation: "warn", logger: { warn() {} } });
+  for (const wrong of [
+    { id: "other-message" }, { workspaceId: "other-workspace" }, { type: "user" }, { status: "completed" },
+    { originRunId: "other-run" }, { originSessionId: "other-session" }, { previousMessageId: null },
+    { replacesMessageId: "previous" }, { updatedRevision: 9 }, { createdAt: 101 },
+  ]) {
+    body = { message: { ...message, ...wrong } };
+    await assert.rejects(client.createStreamingAssistant(request), InternalRpcInvalidResponseError);
+  }
+  body = { result: "updated" };
+  await assert.rejects(client.createStreamingAssistant(request), InternalRpcInvalidResponseError);
+  body = { message };
+  assert.deepEqual(await client.createStreamingAssistant(request), { message });
+  const beginCount = server.attempts.length;
+  const { createdAt: updatedAt, ...scope } = createAssistantInput;
+  for (const invalid of [{}, { result: "created" }, { result: "updated", extra: true }]) {
+    body = invalid;
+    await assert.rejects(client.discardStreamingAssistant({ ...scope, updatedAt }), InternalRpcInvalidResponseError);
+  }
+  body = { result: "updated" };
+  assert.deepEqual(await client.discardStreamingAssistant({ ...scope, updatedAt }), body);
+  assert.ok(server.attempts.slice(0, beginCount).every(call => call.url === AgentApiEndpoints.createStreamingAssistant.path));
+  assert.ok(server.attempts.slice(beginCount).every(call => call.url === AgentApiEndpoints.discardStreamingAssistant.path));
+});

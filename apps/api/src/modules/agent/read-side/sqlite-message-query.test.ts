@@ -502,3 +502,73 @@ test("public run-state exposes the separate model response detail and observes c
     assert.equal(query.getRunState({ workspaceId: "ws", sessionId: "session" }).modelRequestError, null);
   } finally { db.close(); }
 });
+
+
+function addTodolistExecution(db: Database.Database, callId: string, resultPreview: string) {
+  db.prepare(`
+    insert into agent_tool_execution (id, call_part_id, origin_session_id, status, result_preview, updated_revision, created_at, updated_at)
+    values (?, ?, 'session', 'completed', ?, 1, 2, 2)
+  `).run(`${callId}-execution`, callId, resultPreview);
+}
+
+function todolistCall(id: string, position: number) {
+  return { id, position, type: "tool_call" as const, toolName: "todolist", input: {} };
+}
+
+test("latest todolist reads only call IDs and its execution in one snapshot, including retained originals", (t) => {
+  const { db, query } = createFixture();
+  t.after(() => db.close());
+  const session = { workspaceId: "ws", sessionId: "session" };
+  appendMessage(db, { ...session, id: "older", expectedHeadMessageId: null, expectedRevision: 0, type: "assistant",
+    status: "completed", parts: [todolistCall("older-call", 0)], createdAt: 1 });
+  addTodolistExecution(db, "older-call", "retained result");
+  commitCompactionMessageForTest(db, { ...session, id: "summary", expectedHeadMessageId: "older", expectedRevision: 1,
+    textPartId: "summary-text", text: "summary", retainedFromMessageId: "older", createdAt: 3 });
+  appendMessage(db, { ...session, id: "ordinary", expectedHeadMessageId: "summary", expectedRevision: 2, type: "user",
+    status: "completed", parts: [{ id: "body", type: "text", position: 0, text: "ordinary body" }], createdAt: 4 });
+
+  const actualPrepare = db.prepare.bind(db);
+  let scopedQueries = 0;
+  db.prepare = ((sql: string) => {
+    if (/\b(?:from|join)\s+agent_message_part\b/i.test(sql)) {
+      assert.equal(db.inTransaction, true);
+      assert.doesNotMatch(sql, /\b(?:text|tool_input_json)\b|\*/i, "ordinary Part content must not be loaded");
+      scopedQueries++;
+    }
+    if (/\bfrom\s+agent_tool_execution\b/i.test(sql)) assert.equal(db.inTransaction, true);
+    return actualPrepare(sql);
+  }) as typeof db.prepare;
+  try {
+    assert.deepEqual(query.getLatestTodolistToolExecution(session), { resultPreview: "retained result", structuredResult: null });
+    assert.equal(scopedQueries, 1);
+  } finally {
+    db.prepare = actualPrepare;
+  }
+
+  appendMessage(db, { ...session, id: "newer", expectedHeadMessageId: "ordinary", expectedRevision: 3, type: "assistant",
+    status: "completed", parts: [todolistCall("earlier-position", 0), todolistCall("latest-position", 1)], createdAt: 5 });
+  addTodolistExecution(db, "earlier-position", "not the latest result");
+  assert.equal(query.getLatestTodolistToolExecution(session), null);
+  addTodolistExecution(db, "latest-position", "latest result");
+  assert.deepEqual(query.getLatestTodolistToolExecution(session), { resultPreview: "latest result", structuredResult: null });
+});
+
+test("latest todolist scans a live history longer than SQLite's variable limit", (t) => {
+  const { db, query } = createFixture();
+  t.after(() => db.close());
+  const session = { workspaceId: "ws", sessionId: "session" };
+  appendMessage(db, { ...session, id: "root", expectedHeadMessageId: null, expectedRevision: 0, type: "assistant",
+    status: "completed", parts: [todolistCall("root-call", 0)], createdAt: 1 });
+  addTodolistExecution(db, "root-call", "only result at the start of history");
+  const options = db.pragma("compile_options", { simple: false }) as { compile_options: string }[];
+  const limit = Number(options.map((option) => option.compile_options).find((option) => option.startsWith("MAX_VARIABLE_NUMBER="))?.split("=")[1]);
+  assert.ok(Number.isInteger(limit) && limit > 0);
+  db.prepare(`
+    with recursive numbers(n) as (values (1) union all select n + 1 from numbers where n < ?)
+    insert into agent_message (id, workspace_id, previous_message_id, depth, type, status, origin_session_id, updated_revision, created_at, updated_at)
+    select 'm-' || n, 'ws', case n when 1 then 'root' else 'm-' || (n - 1) end, n + 1, 'user', 'completed', 'session', n + 1, n + 1, n + 1
+    from numbers
+  `).run(limit);
+  db.prepare("update agent_session set head_message_id = ?, revision = ? where id = 'session'").run(`m-${limit}`, limit + 1);
+  assert.deepEqual(query.getLatestTodolistToolExecution(session), { resultPreview: "only result at the start of history", structuredResult: null });
+});

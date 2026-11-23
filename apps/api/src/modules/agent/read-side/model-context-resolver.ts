@@ -88,6 +88,7 @@ export type ResolvedModelContext = {
   headMessageId: string | null;
   contextRootMessageId: string | null;
   sessionRevision: number;
+  historyEpoch: number;
   blocks: ResolvedContextBlock[];
   /** 供现有 provider-neutral transcript projector 使用的同一快照投影。 */
   messages: AgentMessage[];
@@ -107,6 +108,8 @@ type SessionRow = {
   contextRootMessageId: string | null;
   revision: number;
 };
+
+type VersionedSessionRow = SessionRow & { historyEpoch: number };
 
 type MessageRow = AgentMessageRow;
 type PartRow = {
@@ -163,6 +166,7 @@ type RunStateRow = {
   status: string;
   activeRunId: string | null;
   lastResponseTotalTokens: number | null;
+  activeAssistantMessageId: string | null;
 };
 
 const SQLITE_IN_BATCH_SIZE = 400;
@@ -298,6 +302,8 @@ function strictMessage(row: MessageRow, parts: AgentMessagePart[]): AgentMessage
 }
 
 /** A corrupt graph/context is never converted into a partial model prompt. */
+export class CompactionBoundaryNotClosedError extends Error {}
+
 export class ModelContextInvariantError extends Error {
   constructor(message: string) {
     super(message);
@@ -487,14 +493,39 @@ export function assertRetainedAnchorOnPreviousChain(db: Db, input: {
 export class ModelContextResolver {
   constructor(private readonly db: Db) {}
 
+  /** Channel reads use physical recency, but include the current summary's original tail. */
+  readChannelContext(session: SessionRow): MessageRow[] {
+    const rootId = session.contextRootMessageId;
+    if (!rootId) return this.loadPhysicalChain(session, session.workspaceId);
+    const root = this.db.prepare(`
+      select type, status, retained_from_message_id as retainedFromMessageId
+      from agent_message where id = ? and workspace_id = ?
+    `).get(rootId, session.workspaceId) as Pick<MessageRow, "type" | "status" | "retainedFromMessageId"> | undefined;
+    if (!root || (root.type === "compaction" && root.status !== "completed")) {
+      throw new ModelContextInvariantError("invalid channel context root");
+    }
+    const anchorId = root.type === "compaction" ? root.retainedFromMessageId : null;
+    const chain = this.loadPhysicalChain(session, session.workspaceId, anchorId ?? rootId);
+    const rootIndex = chain.findIndex((message) => message.id === rootId);
+    const summary = chain[rootIndex];
+    if (!summary) throw new ModelContextInvariantError("context root is not on the current ancestry branch");
+    const retained = summary.type === "compaction" ? this.retainedRange(chain, rootIndex, summary) : [];
+    if (retained.length && !isLegalRetainedOriginalAnchor(retained[0], session.workspaceId)) {
+      throw new ModelContextInvariantError("retained anchor is not a completed original message");
+    }
+    return [...this.normalized(retained), ...chain.slice(rootIndex)];
+  }
+
   /**
    * Internal Fork only. The caller owns the immediate transaction and reads the
    * source coordinates inside it. Unlike ordinary projection, this selection must
    * see streaming messages before normalization can erase the stop boundary.
    */
-  resolveStableForkBoundary(session: SessionRow): { headMessageId: string; contextRootMessageId: string | null } {
+  resolveStableForkBoundary(session: SessionRow, earliestRequiredMessageId: string | null = null): {
+    headMessageId: string; contextRootMessageId: string | null;
+  } {
     if (!this.db.inTransaction) throw new ModelContextInvariantError("stable selection requires a transaction");
-    const chain = this.loadStableForkPhysicalChain(session);
+    const chain = this.loadStableForkPhysicalChain(session, earliestRequiredMessageId);
     const rootIndex = session.contextRootMessageId == null
       ? -1 : chain.findIndex((row) => row.id === session.contextRootMessageId);
     if (session.contextRootMessageId != null && rootIndex < 0) {
@@ -564,7 +595,7 @@ export class ModelContextResolver {
     }
   }
 
-  private loadStableForkPhysicalChain(session: SessionRow): MessageRow[] {
+  private loadStableForkPhysicalChain(session: SessionRow, earliestRequiredMessageId: string | null): MessageRow[] {
     if (!session.headMessageId) return [];
     const rows = this.db.prepare(`
       with recursive chain(id, previous_message_id, workspace_id, traversal_depth, path, missing, cross_workspace, cycle) as (
@@ -578,7 +609,7 @@ export class ModelContextResolver {
           case when message.id is not null and instr(chain.path, '|' || message.id || '|') > 0 then 1 else 0 end
         from chain left join agent_message message on message.id = chain.previous_message_id
         where chain.previous_message_id is not null and chain.missing = 0 and chain.cross_workspace = 0 and chain.cycle = 0
-          and chain.traversal_depth < @maxDepth
+          and chain.traversal_depth < @maxDepth and chain.id is not @earliestRequiredMessageId
       )
       select message.id, message.workspace_id as workspaceId, message.previous_message_id as previousMessageId,
         message.replaces_message_id as replacesMessageId, message.retained_from_message_id as retainedFromMessageId,
@@ -587,11 +618,12 @@ export class ModelContextResolver {
         message.created_at as createdAt, message.updated_at as updatedAt,
         chain.missing, chain.cross_workspace as crossWorkspace, chain.cycle, chain.traversal_depth as traversalDepth
       from chain left join agent_message message on message.id = chain.id order by chain.traversal_depth desc
-    `).all({ ...session, maxDepth: MAX_RETAINED_ANCHOR_ANCESTRY_DEPTH }) as Array<MessageRow & {
+    `).all({ ...session, maxDepth: MAX_RETAINED_ANCHOR_ANCESTRY_DEPTH, earliestRequiredMessageId }) as Array<MessageRow & {
       missing: number; crossWorkspace: number; cycle: number; traversalDepth: number;
     }>;
     if (!rows.length || rows.some((row) => row.missing || row.crossWorkspace || row.cycle)
-      || (rows[0]!.traversalDepth === MAX_RETAINED_ANCHOR_ANCESTRY_DEPTH && rows[0]!.previousMessageId != null)) {
+      || (earliestRequiredMessageId != null && rows[0]!.id !== earliestRequiredMessageId)
+      || (earliestRequiredMessageId == null && rows[0]!.traversalDepth === MAX_RETAINED_ANCHOR_ANCESTRY_DEPTH && rows[0]!.previousMessageId != null)) {
       throw new ModelContextInvariantError("source physical ancestry is invalid");
     }
     return rows.map(({ missing: _missing, crossWorkspace: _crossWorkspace, cycle: _cycle,
@@ -646,19 +678,29 @@ export class ModelContextResolver {
     expectedRevision: number;
     retainedFromMessageId: string | null;
     primaryProfile?: PrimaryProjectionProfile;
+    cutoffMessageId?: string;
+    requireClosedBoundary?: boolean;
   }) {
-    if (input.retainedFromMessageId == null) return;
-    const session = this.db.prepare(`
-      select workspace_id as workspaceId, id as sessionId, head_message_id as headMessageId,
-             context_root_message_id as contextRootMessageId, revision
-      from agent_session where workspace_id = @workspaceId and id = @sessionId
-    `).get(input) as SessionRow | undefined;
+    if (input.retainedFromMessageId == null && !input.requireClosedBoundary) return;
+    const session = this.readSession(input);
     if (!session
       || session.headMessageId !== input.expectedHeadMessageId
       || Number(session.revision) !== input.expectedRevision) {
       throw new RetainedAnchorValidationError("session coordinates changed before retained anchor validation");
     }
     const chain = this.loadPhysicalChain(session, input.workspaceId);
+    if (input.cutoffMessageId != null || input.requireClosedBoundary) {
+      const range = this.effectivePhysicalRange(session, chain);
+      if (input.cutoffMessageId != null) {
+        const cutoff = range.findIndex((message) => message.id === input.cutoffMessageId);
+        const anchor = range.findIndex((message) => message.id === input.retainedFromMessageId);
+        if (cutoff < 0 || anchor < 0 || anchor > cutoff || range[cutoff]!.status !== "completed") {
+          throw new RetainedAnchorValidationError("frozen cutoff and retained anchor are not in the effective ancestry window");
+        }
+      }
+      this.assertClosedCompactionRange(range);
+    }
+    if (input.retainedFromMessageId == null) return;
     const hydrated = this.hydrate(
       input.workspaceId,
       session,
@@ -706,7 +748,27 @@ export class ModelContextResolver {
   }
 
   resolve(input: { workspaceId: string; sessionId: string; runId?: string }): ResolvedModelContext {
-    return this.db.transaction(() => this.resolveCurrent(input))();
+    return this.db.transaction(() => this.resolveCurrent(input, this.readSession(input)))();
+  }
+
+  resolveForCompaction(input: {
+    workspaceId: string; sessionId: string; runId: string;
+    expected?: { headMessageId: string | null; sessionRevision: number };
+  }): ResolvedModelContext | { outcome: "stale" | "not_closed" } {
+    if (!input.expected) return this.resolve(input);
+    const expected = input.expected;
+    return this.db.transaction(() => {
+      const session = this.readSession(input);
+      if (session && (session.headMessageId !== expected.headMessageId || session.revision !== expected.sessionRevision)) {
+        return { outcome: "stale" as const };
+      }
+      try {
+        return this.resolveCurrent(input, session, true);
+      } catch (error) {
+        if (error instanceof CompactionBoundaryNotClosedError) return { outcome: "not_closed" as const };
+        throw error;
+      }
+    })();
   }
 
   /** 仅供子类在不改变读取语义的前提下观测已建立的 deferred read snapshot。 */
@@ -714,17 +776,20 @@ export class ModelContextResolver {
     // no-op
   }
 
-  private resolveCurrent(input: { workspaceId: string; sessionId: string; runId?: string }): ResolvedModelContext {
-    const session = this.db.prepare(`
+  private readSession(input: { workspaceId: string; sessionId: string }) {
+    return this.db.prepare(`
       select workspace_id as workspaceId, id as sessionId, head_message_id as headMessageId,
-             context_root_message_id as contextRootMessageId, revision
+             context_root_message_id as contextRootMessageId, revision, history_epoch as historyEpoch
       from agent_session where workspace_id = @workspaceId and id = @sessionId
-    `).get(input) as SessionRow | undefined;
+    `).get(input) as VersionedSessionRow | undefined;
+  }
+
+  private resolveCurrent(input: { workspaceId: string; sessionId: string; runId?: string }, session: VersionedSessionRow | undefined, requireClosed = false): ResolvedModelContext {
     if (!session) throw new ModelContextInvariantError("session not found");
 
     const runState = this.db.prepare(`
       select status, active_run_id as activeRunId,
-             last_response_total_tokens as lastResponseTotalTokens
+             last_response_total_tokens as lastResponseTotalTokens, active_assistant_message_id as activeAssistantMessageId
       from session_run_state
       where workspace_id = @workspaceId and session_id = @sessionId
     `).get(input) as RunStateRow | undefined;
@@ -764,6 +829,10 @@ export class ModelContextResolver {
     }
 
     const chain = this.loadPhysicalChain(session, input.workspaceId);
+    if (requireClosed) {
+      if (runState.activeAssistantMessageId != null) throw new CompactionBoundaryNotClosedError("active Assistant at compaction boundary");
+      this.assertClosedCompactionRange(this.effectivePhysicalRange(session, chain));
+    }
     const pendingTools = run ? this.loadPendingTools({
       workspaceId: input.workspaceId,
       sessionId: input.sessionId,
@@ -774,6 +843,7 @@ export class ModelContextResolver {
     const hydrated = this.hydrate(input.workspaceId, session, selected, policy);
     return {
       ...hydrated,
+      historyEpoch: session.historyEpoch,
       run,
       pendingTools,
       pendingAssistantMessageIds: new Set(pendingTools.map((tool) => tool.assistantMessageId)),
@@ -830,7 +900,7 @@ export class ModelContextResolver {
     });
   }
 
-  private loadPhysicalChain(session: SessionRow, workspaceId: string): MessageRow[] {
+  private loadPhysicalChain(session: SessionRow, workspaceId: string, stopAtMessageId: string | null = null): MessageRow[] {
     if (!session.headMessageId) return [];
     const rows = this.db.prepare(`
       with recursive chain(id, workspace_id, previous_message_id, replaces_message_id, retained_from_message_id, depth, type, status,
@@ -843,14 +913,14 @@ export class ModelContextResolver {
                message.depth, message.type, message.status, message.origin_session_id, message.origin_run_id,
                message.updated_revision, message.created_at, message.updated_at
         from agent_message message join chain on chain.previous_message_id = message.id
-        where message.workspace_id = @workspaceId
+        where message.workspace_id = @workspaceId and chain.id is not @stopAtMessageId
       )
       select id, workspace_id as workspaceId, previous_message_id as previousMessageId,
              replaces_message_id as replacesMessageId, retained_from_message_id as retainedFromMessageId,
              depth, type, status, origin_session_id as originSessionId, origin_run_id as originRunId,
              updated_revision as updatedRevision, created_at as createdAt, updated_at as updatedAt
       from chain order by depth asc
-    `).all({ headMessageId: session.headMessageId, workspaceId }) as MessageRow[];
+    `).all({ headMessageId: session.headMessageId, workspaceId, stopAtMessageId }) as MessageRow[];
     if (!rows.some((row) => row.id === session.headMessageId)) {
       throw new ModelContextInvariantError("session head is not reachable in workspace");
     }
@@ -873,6 +943,36 @@ export class ModelContextResolver {
     const normalizedTail = this.normalized(retained);
     const normalizedAfterSummary = this.normalized(chain.slice(rootIndex + 1));
     return [root, ...normalizedTail, ...normalizedAfterSummary];
+  }
+
+  private effectivePhysicalRange(session: SessionRow, chain: MessageRow[]): MessageRow[] {
+    if (!session.contextRootMessageId) return chain;
+    const rootIndex = chain.findIndex((message) => message.id === session.contextRootMessageId);
+    const root = chain[rootIndex];
+    if (!root) throw new ModelContextInvariantError("context root is not on the current ancestry branch");
+    const retained = root.type === "compaction" ? this.retainedRange(chain, rootIndex, root) : [];
+    return [...retained, ...chain.slice(rootIndex)];
+  }
+
+  /** Check raw history before projection can hide a streaming or incomplete block. */
+  private assertClosedCompactionRange(range: MessageRow[]) {
+    if (range.some((row) => row.status === "streaming")) {
+      throw new CompactionBoundaryNotClosedError("streaming message at compaction boundary");
+    }
+    const assistants = new Map(range.filter((row) => row.type === "assistant").map((row) => [row.id, row]));
+    for (const ids of inBatches([...assistants.keys()])) {
+      const calls = this.db.prepare(`
+        select part.message_id as messageId, count(execution.id) as executionCount,
+               count(case when execution.status in ('queued', 'running') then 1 end) as pendingCount
+        from agent_message_part part left join agent_tool_execution execution on execution.call_part_id = part.id
+        where part.type = 'tool_call' and part.message_id in (${ids.map(() => "?").join(",")})
+        group by part.id
+      `).all(...ids) as { messageId: string; executionCount: number; pendingCount: number }[];
+      if (calls.some((call) => call.pendingCount > 0
+        || (assistants.get(call.messageId)?.status === "completed" && call.executionCount !== 1))) {
+        throw new CompactionBoundaryNotClosedError("unclosed tool-call block at compaction boundary");
+      }
+    }
   }
 
   private retainedRange(chain: MessageRow[], rootIndex: number, root: MessageRow): MessageRow[] {
@@ -901,7 +1001,7 @@ export class ModelContextResolver {
     });
   }
 
-  private hydrate(workspaceId: string, session: SessionRow, selected: MessageRow[], policy?: AgentEffectiveInputPolicy): ResolvedModelContext {
+  private hydrate(workspaceId: string, session: SessionRow, selected: MessageRow[], policy?: AgentEffectiveInputPolicy): Omit<ResolvedModelContext, "historyEpoch"> {
     const interactiveInput = policy ?? readEffectiveInputPolicy(this.db, { workspaceId, sessionId: session.sessionId }, selected.map(message => message.id));
     if (selected.length === 0) {
       return {

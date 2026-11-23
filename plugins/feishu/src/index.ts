@@ -1,5 +1,6 @@
 import { clearTimeout as clearSleepTimeout, setTimeout as sleepTimeout } from "node:timers";
 import { createInternalClient } from "./internal-client.js";
+import { createManualCompactionFeedback } from "./manual-compaction-feedback.js";
 import { policyLabel } from "./policy.js";
 import type { RunCompletedEvent } from "./run-events.js";
 import { shouldBroadcastToChat } from "./run-events.js";
@@ -557,6 +558,8 @@ function createGateway(params: GatewayStartParams): FeishuGateway {
   let tokenCache: { token: string; expiresAt: number } | null = null;
   let sseLoopTask: Promise<void> | null = null;
   let storeClosed = false;
+  // One immutable lifetime per gateway/SQLite connection, not per SSE reconnect.
+  const manualFeedbackLifetime = new AbortController();
 
   async function requestFeishuJson(action: string, input: RequestInfo | URL, init?: RequestInit): Promise<Record<string, any>> {
     const res = await fetch(input, init);
@@ -578,7 +581,8 @@ function createGateway(params: GatewayStartParams): FeishuGateway {
     return record;
   }
 
-  async function getTenantAccessToken() {
+  async function getTenantAccessToken(signal?: AbortSignal) {
+    signal?.throwIfAborted();
     const now = Date.now();
     if (tokenCache && tokenCache.expiresAt > now + 10_000) return tokenCache.token;
     const res = await requestFeishuJson(
@@ -586,10 +590,12 @@ function createGateway(params: GatewayStartParams): FeishuGateway {
       `${baseDomain}/open-apis/auth/v3/tenant_access_token/internal`,
       {
         method: "POST",
+        ...(signal ? { signal } : {}),
         headers: { "content-type": "application/json; charset=utf-8" },
         body: JSON.stringify({ app_id: appId, app_secret: appSecret })
       }
     );
+    signal?.throwIfAborted();
     const token = normalizeText(res.tenant_access_token);
     if (!token) throw new Error(`[feishu] get tenant access token failed: missing tenant_access_token`);
     const expiresIn = Number(res.expire ?? 7200);
@@ -597,10 +603,12 @@ function createGateway(params: GatewayStartParams): FeishuGateway {
     return token;
   }
 
-  async function replyText(chatId: string, messageId: string, text: string) {
-    const token = await getTenantAccessToken();
+  async function replyText(chatId: string, messageId: string, text: string, signal?: AbortSignal) {
+    const token = await getTenantAccessToken(signal);
+    signal?.throwIfAborted();
     await requestFeishuJson("reply message", `${baseDomain}/open-apis/im/v1/messages/${encodeURIComponent(messageId)}/reply`, {
       method: "POST",
+      ...(signal ? { signal } : {}),
       headers: {
         "content-type": "application/json",
         Authorization: `Bearer ${token}`
@@ -662,16 +670,29 @@ function createGateway(params: GatewayStartParams): FeishuGateway {
     return { found: Boolean(res?.found), text: normalizeText(res?.text) };
   }
 
+  const manualCompaction = createManualCompactionFeedback({
+    store,
+    signal: manualFeedbackLifetime.signal,
+    query: ({ workspaceId, sessionId, runId }, signal) => client.get(
+      `/api/internal/agent/sessions/${encodeURIComponent(sessionId)}/runs/${encodeURIComponent(runId)}?workspaceId=${encodeURIComponent(workspaceId)}`,
+      { pluginId: "feishu", signal },
+    ),
+    replyText,
+  });
+
+  function logManualCompactionFeedbackError(err: unknown) {
+    logger.warn(`[feishu] compact status check failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
   async function handleRunCompleted(event: RunCompletedEvent) {
-    if (event.finalStatus !== "completed") return;
-    const compactPending = store.getCompactPending(event.runId);
-    if (compactPending) {
-      if (store.hasSent(event.eventId, compactPending.chatKey)) return;
-      await replyText(compactPending.chatId, compactPending.messageId, "压缩完成");
-      store.saveSent(event.eventId, compactPending.chatKey, event.runId);
-      store.deleteCompactPending(event.runId);
+    // Record the terminal trigger now, but do not stall the serial SSE reader
+    // while the manual run's status check or reply is in flight.
+    const feedback = manualCompaction.onTerminal(event);
+    if (feedback) {
+      void feedback.catch(logManualCompactionFeedbackError);
       return;
     }
+    if (event.finalStatus !== "completed") return;
 
     const runMap = store.getRunMap(event.runId);
     if (runMap) {
@@ -731,7 +752,7 @@ function createGateway(params: GatewayStartParams): FeishuGateway {
           if (done) break;
           buffer += decoder.decode(value, { stream: true });
           let idx = buffer.indexOf("\n\n");
-          while (idx >= 0) {
+          while (!stopped && idx >= 0) {
             const block = buffer.slice(0, idx);
             buffer = buffer.slice(idx + 2);
             const parsed = parseSseEventBlock(block);
@@ -902,10 +923,12 @@ function createGateway(params: GatewayStartParams): FeishuGateway {
     }
 
     if (cmd.cmd === "/c") {
+      const { signal } = manualFeedbackLifetime;
+      if (signal.aborted) return;
       const sessionId = normalizeText(binding?.sessionId);
       const workspaceId = normalizeText(binding?.workspaceId);
       if (!sessionId || !workspaceId) {
-        await replyText(ctx.chatId, ctx.messageId, "请先使用 /ss 绑定会话");
+        await replyText(ctx.chatId, ctx.messageId, "请先使用 /ss 绑定会话", signal);
         return;
       }
       try {
@@ -914,43 +937,43 @@ function createGateway(params: GatewayStartParams): FeishuGateway {
           clientRequestId: `im_feishu_${buildChatKey(ctx.chatId)}_${ctx.messageId}_compact`,
           ...(normalizeText(binding?.agentId) ? { agentId: normalizeText(binding?.agentId) } : {})
         });
-        if (result?.scheduled) {
-          const runId = normalizeText(result?.runId);
-          if (runId) {
-            store.mapCompactPending(runId, { chatKey: buildChatKey(ctx.chatId), chatId: ctx.chatId, messageId: ctx.messageId });
-          }
-          await replyText(ctx.chatId, ctx.messageId, "已触发 compact，正在处理…");
-        } else {
-          await replyText(ctx.chatId, ctx.messageId, "compact 已受理");
+        if (signal.aborted) return;
+        const runId = result?.scheduled ? normalizeText(result.runId) : "";
+        if (runId) {
+          store.mapCompactPending(runId, { chatKey: buildChatKey(ctx.chatId), chatId: ctx.chatId, messageId: ctx.messageId });
+          const feedback = manualCompaction.afterRegistration({ workspaceId, sessionId, runId });
+          if (feedback) void feedback.catch(logManualCompactionFeedbackError);
         }
+        await replyText(ctx.chatId, ctx.messageId, "已受理 compact", signal);
       } catch (err) {
+        if (signal.aborted) return;
         const message = err instanceof Error ? err.message : String(err);
         const statusCode = typeof (err as any)?.statusCode === "number" ? Number((err as any).statusCode) : 0;
         logger.warn(`[feishu] compact command failed: ${message}`);
         if (statusCode === 404) {
-          await replyText(ctx.chatId, ctx.messageId, "compact 失败：会话或工作区不存在，请重新 /ss 绑定后再试");
+          await replyText(ctx.chatId, ctx.messageId, "compact 失败：会话或工作区不存在，请重新 /ss 绑定后再试", signal);
         } else if (statusCode === 401) {
-          await replyText(ctx.chatId, ctx.messageId, "compact 失败：鉴权失败，请联系管理员检查服务配置");
+          await replyText(ctx.chatId, ctx.messageId, "compact 失败：鉴权失败，请联系管理员检查服务配置", signal);
         } else if (statusCode === 400) {
           const errCode = normalizeText((err as any)?.code).toUpperCase();
           const lower = normalizeText(message).toLowerCase();
           if (errCode === "AGENT_COMPACTION_EMPTY" || errCode === "AGENT_COMPACTION_NOT_NEEDED") {
-            await replyText(ctx.chatId, ctx.messageId, "compact 失败：当前会话暂无可压缩上下文");
+            await replyText(ctx.chatId, ctx.messageId, "compact 失败：当前会话暂无可压缩上下文", signal);
           } else if (errCode === "AGENT_SUBTASK_READONLY") {
-            await replyText(ctx.chatId, ctx.messageId, "compact 失败：子任务会话不支持压缩");
+            await replyText(ctx.chatId, ctx.messageId, "compact 失败：子任务会话不支持压缩", signal);
           } else if (lower.includes("workspaceid mismatch")) {
-            await replyText(ctx.chatId, ctx.messageId, "compact 失败：会话与工作区不匹配，请重新 /ss 绑定后再试");
+            await replyText(ctx.chatId, ctx.messageId, "compact 失败：会话与工作区不匹配，请重新 /ss 绑定后再试", signal);
           } else if (lower.includes("clientrequestid is required")) {
-            await replyText(ctx.chatId, ctx.messageId, "compact 失败：请求参数缺失，请稍后重试");
+            await replyText(ctx.chatId, ctx.messageId, "compact 失败：请求参数缺失，请稍后重试", signal);
           } else {
-            await replyText(ctx.chatId, ctx.messageId, "compact 失败：当前请求不满足压缩条件");
+            await replyText(ctx.chatId, ctx.messageId, "compact 失败：当前请求不满足压缩条件", signal);
           }
         } else if (statusCode === 409) {
-          await replyText(ctx.chatId, ctx.messageId, "compact 失败：当前会话正在运行，请稍后再试");
+          await replyText(ctx.chatId, ctx.messageId, "compact 失败：当前会话正在运行，请稍后再试", signal);
         } else if (statusCode === 503) {
-          await replyText(ctx.chatId, ctx.messageId, "compact 失败：服务暂不可用，请稍后再试");
+          await replyText(ctx.chatId, ctx.messageId, "compact 失败：服务暂不可用，请稍后再试", signal);
         } else {
-          await replyText(ctx.chatId, ctx.messageId, `compact 失败：${message || "未知错误"}`);
+          await replyText(ctx.chatId, ctx.messageId, `compact 失败：${message || "未知错误"}`, signal);
         }
       }
       return;
@@ -1250,6 +1273,7 @@ function createGateway(params: GatewayStartParams): FeishuGateway {
     },
     async stop() {
       stopped = true;
+      manualFeedbackLifetime.abort();
       if (sseAbort) {
         try {
           sseAbort.abort();
@@ -1297,7 +1321,7 @@ function createGateway(params: GatewayStartParams): FeishuGateway {
   };
 
   gateway.start = async () => {
-    if (storeClosed) throw new Error("[feishu] gateway already stopped");
+    if (storeClosed || manualFeedbackLifetime.signal.aborted) throw new Error("[feishu] gateway already stopped");
     stopped = false;
     try {
       sseLoopTask = startSseLoop();

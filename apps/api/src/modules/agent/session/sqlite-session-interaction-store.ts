@@ -86,6 +86,7 @@ export class SqliteSessionInteractionStore implements SessionInteractionStore {
       visibility: input.visibility,
       executionParent: input.executionParent,
       allowSourceWithActiveRun: input.allowSourceWithActiveRun,
+      boundaryPolicy: input.boundaryPolicy,
       createdAt: input.createdAt
     });
     const result = getMessageSessionById(this.dependencies.db, forked.id);

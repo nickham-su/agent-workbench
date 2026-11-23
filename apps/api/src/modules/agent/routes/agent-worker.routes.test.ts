@@ -25,6 +25,7 @@ function sourceResponse() {
     headMessageId: "head",
     contextRootMessageId: null,
     sessionRevision: 7,
+    historyEpoch: 2,
     uiLocale: null,
     oneShotSystem: "",
     pendingBoundary: null,

@@ -1,7 +1,7 @@
 import { AgentRuntimeRetirementNotifier } from "@agent-workbench/shared/node/agent-runtime-retirement";
-import { projectEffectiveUserContent, AGENT_QUEUE_INPUT_POLICY_VERSION } from "@agent-workbench/shared";
+import { projectEffectiveUserContent, AGENT_QUEUE_INPUT_POLICY_VERSION, primaryProjectionIdentity, primaryProjectionModelId } from "@agent-workbench/shared";
 import { buildQueueInputSnapshotView, queueOutputReservation, queueInputSnapshotHash, canonicalQueueInputJson, QueueInputBudgetError, type BudgetImage } from "./queue-input-budget.js";
-import type { AgentInteractiveInputBinding, AgentApiPrepareInteractiveInputResponse } from "@agent-workbench/shared/internal-contracts/agent-api";
+import { AgentApiEndpoints, type AgentInteractiveInputBinding, type AgentApiPrepareInteractiveInputResponse } from "@agent-workbench/shared/internal-contracts/agent-api";
 import { AgentRunStopRegistry, AgentRuntimeStopError } from "@agent-workbench/shared/node/agent-run-stop";
 import type { AgentWorkerStopRunsRequest } from "@agent-workbench/shared/internal-contracts/agent-worker";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
@@ -81,8 +81,9 @@ import {
   serializeAssistantDebugRecord,
 } from "./debug/project-assistant-debug-record.js";
 import { CompactionExecutor, CompactionNoticeFenceLostError } from "./compaction/executor.js";
+import { computeCompactionProfileFingerprint } from "./compaction/planner.js";
+import { SessionCompactionSlots } from "./compaction/session-slots.js";
 import { MODEL_RETRY_BACKOFF_BASE_MS, computeRetryBackoffMs, normalizeModelRequestMaxRetries, normalizeRetryBackoffMaxMs } from "./retry-backoff.js";
-import type { CompactionCasState, CompactionMode } from "./compaction/types.js";
 export { computeRetryBackoffMs, normalizeRetryBackoffMaxMs } from "./retry-backoff.js";
 
 function nowMs() {
@@ -216,6 +217,8 @@ function toolErrorMessage(error: unknown) {
   if (error instanceof Error) return error.message || error.name || "Error";
   return String(error || "Error");
 }
+
+class CompactionCommitPendingError extends Error {}
 
 class CompactionConflictError extends Error {
   constructor(cause?: unknown) {
@@ -932,13 +935,6 @@ export class ControlReadPermanentError extends Error {
   }
 }
 
-class CompactionInputLimitError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "CompactionInputLimitError";
-  }
-}
-
 function isRetryableControlWriteError(error: unknown) {
   if (error instanceof InternalRpcTimeoutError || error instanceof InternalRpcNetworkError) return true;
   if (!(error instanceof InternalRpcHttpError)) return false;
@@ -963,6 +959,7 @@ function assertFencedWriteUpdated(operation: string, response: { result: "update
 const EMPTY_PROMPT_CONTEXT: PromptContext = {
   headMessageId: null,
   sessionRevision: 0,
+  historyEpoch: 0,
   system: "",
   messages: [],
   tools: [],
@@ -1068,10 +1065,7 @@ function buildProviderOptionsWithPromptCacheKey(params: {
 }
 
 function createLanguageModel(profile: ExecutionProfile) {
-  const providerModelId =
-    typeof profile.model.providerModelId === "string" && profile.model.providerModelId.trim()
-      ? profile.model.providerModelId.trim()
-      : profile.model.id;
+  const providerModelId = primaryProjectionModelId(profile);
 
   if (profile.provider.npm === "@ai-sdk/openai") {
     const sdk = createOpenAI({
@@ -1683,6 +1677,7 @@ export class AgentRunner {
   private readonly runtimeAdmissionEnabled: boolean;
   private readonly retirements: AgentRuntimeRetirementNotifier;
   private shuttingDown = false;
+  private readonly compactionSlots = new SessionCompactionSlots();
   get runtimeInstanceId() { return this.stopRegistry.runtimeInstanceId; }
   private readonly pluginRuntimeManager: PluginRuntimeManager;
   private readonly nestedChildrenByParent = new Map<string, Set<string>>();
@@ -1831,6 +1826,7 @@ export class AgentRunner {
   /** Drain is bounded; only the Manager's observed process exit can prove a timed-out shutdown. */
   async shutdownRetirements(timeoutMs = 2000) {
     this.shuttingDown = true;
+    this.compactionSlots.clear();
     for (const queued of this.queue.splice(0)) {
       this.queuedRunIds.delete(queued.runId);
       const token = this.stopTokens.get(queued.runId);
@@ -1964,6 +1960,9 @@ export class AgentRunner {
 
   async cancelSessionAndWait(input: { sessionId: string; timeoutMs: number }): Promise<boolean> {
     const sessionIds = this.collectSessionTree(input.sessionId);
+    // Workspace deletion has already closed the durable write fence. Do not
+    // wait for background generation or try to confirm the deleted Run's slot.
+    this.compactionSlots.clearSessions(sessionIds);
     this.cancelSession(input.sessionId);
     const deadline = Date.now() + input.timeoutMs;
     while (!this.isSessionTreeIdle(sessionIds)) {
@@ -2712,35 +2711,24 @@ export class AgentRunner {
     }
   }
 
-  private async executeCompaction(params: {
-    mode: CompactionMode;
-    profile: ExecutionProfile;
-    run: QueuedRun;
-    signal: AbortSignal;
-    casState?: CompactionCasState;
-  }) {
-    // A timeout can lose the response after the notice was stored. Attempt a
-    // best-effort clear even if the preceding notice write was inconclusive.
-    let retryNoticeMayNeedClear = false;
-    let noticeExpectedRevision: number | undefined;
+  private compactionExecutor(manualRun?: QueuedRun) {
+    // Only an explicit manual Run owns the visible compaction retry notice.
     let noticeWritesDisabled = false;
-    const executor = new CompactionExecutor({
+    return new CompactionExecutor({
       apiClient: this.apiClient,
       logger: this.logger,
       nowMs: this.nowMsFn,
       newId: newSortableId,
-      onSummaryRetry: async ({ expectedRevision, retryAttempt, maxRetries, delayMs, abortSignal }) => {
+      onSummaryRetry: manualRun ? async ({ expectedRevision, retryAttempt, maxRetries, delayMs, abortSignal }) => {
         if (noticeWritesDisabled) return;
-        noticeExpectedRevision = expectedRevision;
         const request = {
-          workspaceId: params.run.workspaceId,
-          sessionId: params.run.sessionId,
-          runId: params.run.runId,
+          workspaceId: manualRun.workspaceId,
+          sessionId: manualRun.sessionId,
+          runId: manualRun.runId,
           runNoticeText: `正在压缩上下文，${Math.ceil(delayMs / 1_000)} 秒后重试（${retryAttempt}/${maxRetries}）`,
           compactionExpectedRevision: expectedRevision,
           updatedAt: this.nowMsFn(),
         };
-        retryNoticeMayNeedClear = true;
         try {
           if (!await this.tryUpdateCompactionNotice(request, abortSignal)) {
             noticeWritesDisabled = true;
@@ -2750,7 +2738,7 @@ export class AgentRunner {
           if (error instanceof FencedWriteIgnoredError || error instanceof FencedWriteMissingError) throw new CompactionNoticeFenceLostError();
           throw error;
         }
-      },
+      } : undefined,
       generateSummary: async (input) => await this.generateSingleCallSummary({
         profile: input.profile,
         input: {
@@ -2763,37 +2751,136 @@ export class AgentRunner {
         },
       }),
     });
-    const result = await executor.execute({
-      mode: params.mode,
-      profile: params.profile,
-      workspaceId: params.run.workspaceId,
-      sessionId: params.run.sessionId,
-      runId: params.run.runId,
-      abortSignal: params.signal,
-      casState: params.casState,
-    });
-    // Manual runs become terminal; proactive runs may continue to the next
-    // model step. Normal model creation also clears the notice if this bounded
-    // best-effort cleanup cannot reach the control plane.
-    if (retryNoticeMayNeedClear && params.mode === "proactive" && !params.signal.aborted &&
-      (result.kind === "committed" || result.kind === "skipped" || result.kind === "blocked" || result.kind === "unavailable")) {
-      const request = { workspaceId: params.run.workspaceId, sessionId: params.run.sessionId, runId: params.run.runId,
-        runNoticeText: "", compactionExpectedRevision: noticeExpectedRevision, updatedAt: this.nowMsFn() };
-      try {
-        if (!await this.tryUpdateCompactionNotice(request, params.signal)) {
-          this.logger.warn("[agent-worker] compaction retry notice cleanup unavailable");
-        }
-      } catch (error) {
-        if (params.signal.aborted) return result;
-        // Committing the summary is durable, but a stale Worker cannot proceed
-        // to a model request or select another terminal outcome for this Run.
-        // The processRun fence handler stops without attempting a failed terminal.
-        if (result.kind === "committed") this.logger.warn("[agent-worker] compaction committed; retry notice cleanup fence lost; stopping run");
-        if (error instanceof FencedWriteIgnoredError || error instanceof FencedWriteMissingError) throw new CompactionNoticeFenceLostError();
-        throw error;
+  }
+
+  private readModelContext(run: QueuedRun) {
+    return this.apiClient.getPromptContext({ workspaceId: run.workspaceId, sessionId: run.sessionId, runId: run.runId });
+  }
+
+  private async startBackgroundCompaction(profile: ExecutionProfile, run: QueuedRun, context: PromptContext, signal: AbortSignal) {
+    if (this.shuttingDown || signal.aborted || !context.headMessageId) return;
+    const slot = this.compactionSlots.reserve(run, this.concurrency);
+    if (!slot) return;
+    const controller = slot.controller!;
+    const configured = Math.floor(profile.runtime.modelTotalTimeoutMs);
+    const duration = configured > 0 ? configured : 5 * 60_000;
+    const deadline = this.nowMsFn() + duration;
+    const release = () => { this.compactionSlots.replace(run, slot); };
+    const timeout = setTimeout(release, duration);
+    timeout.unref();
+    controller.signal.addEventListener("abort", () => clearTimeout(timeout), { once: true });
+    // Stop may cancel the foreground's fetch, but after freeze it cannot cancel the Session's work.
+    const executor = this.compactionExecutor();
+    let needsFreshContext = false;
+    try {
+      const frozen = await executor.freeze({ workspaceId: run.workspaceId, sessionId: run.sessionId, runId: run.runId }, {
+        headMessageId: context.headMessageId, sessionRevision: context.sessionRevision,
+      }, AbortSignal.any([signal, controller.signal]));
+      if (frozen && "outcome" in frozen) needsFreshContext = true;
+      else if (frozen && this.compactionSlots.get(run) === slot && !signal.aborted) {
+        setImmediate(() => {
+          if (controller.signal.aborted) return;
+          void executor.generateFromFrozen(frozen, profile, deadline, controller.signal).then(candidate => {
+            this.compactionSlots.replace(run, slot, candidate ? { state: "ready", candidate } : undefined);
+          }, release).finally(() => clearTimeout(timeout));
+        });
+        return;
+      }
+    } catch (error) {
+      if (error instanceof InternalRpcHttpError && (error.status === 404 || error.status === 409 || error.status === 423)) {
+        // The freeze may race a version change or loss of write permission.
+        // Recheck the foreground boundary rather than carrying this snapshot forward.
+        needsFreshContext = true;
+      } else if (!signal.aborted && !controller.signal.aborted) {
+        this.logger.warn("[agent-worker] unable to freeze background compaction source");
       }
     }
+    clearTimeout(timeout);
+    release();
+    return needsFreshContext;
+  }
+
+  private async confirmPendingCompaction(run: QueuedRun) {
+    const slot = this.compactionSlots.get(run);
+    if (slot?.state !== "submitting") return "none" as const;
+    const confirmation = await this.compactionExecutor().confirmCommit(slot.request, { singleAttempt: true });
+    if (confirmation === "committed" || confirmation === "closed_without_artifact") {
+      this.compactionSlots.replace(run, slot);
+      return confirmation;
+    }
+    return "not_committed" as const;
+  }
+
+  private async useReadyCompaction(profile: ExecutionProfile, run: QueuedRun, context: PromptContext, signal: AbortSignal, manual: boolean) {
+    const slot = this.compactionSlots.get(run);
+    if (slot?.state !== "ready") return "none" as const;
+    const { candidate } = slot;
+    if (candidate.historyEpoch !== context.historyEpoch) {
+      this.compactionSlots.replace(run, slot);
+      return "invalid_candidate" as const;
+    }
+    if (candidate.fingerprint !== computeCompactionProfileFingerprint(profile) || (manual && candidate.chinesePrompt !== (context.uiLocale === "zh-CN"))) {
+      if (!manual) this.compactionSlots.replace(run, slot);
+      return "incompatible" as const;
+    }
+    const request = {
+      workspaceId: run.workspaceId, sessionId: run.sessionId, runId: run.runId,
+      messageId: candidate.messageId, textPartId: candidate.textPartId,
+      expectedHeadMessageId: context.headMessageId, expectedRevision: context.sessionRevision,
+      retainedFromMessageId: candidate.retainedFromMessageId,
+      candidate: { cutoffMessageId: candidate.cutoffMessageId, contextRootMessageId: candidate.contextRootMessageId,
+        historyEpoch: candidate.historyEpoch, projectionIdentity: primaryProjectionIdentity(profile) },
+      summaryText: candidate.summaryText, createdAt: this.nowMsFn(),
+      ...(manual ? { intent: { status: "completed" as const, code: "compaction_completed" as const, detail: null } } : {}),
+    };
+    const submitting = { state: "submitting" as const, request };
+    if (!this.compactionSlots.replace(run, slot, submitting)) return "none" as const;
+    let result;
+    try {
+      result = await this.compactionExecutor().commitFrozen(request, signal);
+    } catch (error) {
+      this.compactionSlots.replace(run, submitting, slot);
+      throw error;
+    }
+    if (result === "unknown" || result === "ignored") throw new CompactionCommitPendingError();
+    const release = result === "updated" || result === "invalid_candidate" || result === "closed_without_artifact";
+    this.compactionSlots.replace(run, submitting, release ? undefined : slot);
+    if (result === "run_fence_lost" || result === "closed_without_artifact") throw new FencedWriteIgnoredError("commit compaction");
     return result;
+  }
+
+  private async maybeApplyReadyCompaction(profile: ExecutionProfile, run: QueuedRun, context: PromptContext, signal: AbortSignal,
+    reload = () => this.readModelContext(run)) {
+    if (signal.aborted || context.pendingTools.length) return context;
+    const confirmed = await this.confirmPendingCompaction(run);
+    if (confirmed === "not_committed") throw new CompactionCommitPendingError();
+    if (confirmed !== "none") return reload();
+    const result = await this.useReadyCompaction(profile, run, context, signal, false);
+    if (result === "unsafe_boundary") throw new FencedWriteIgnoredError("compaction model boundary changed");
+    return result === "updated" || result === "coordinates_changed" || result === "invalid_candidate" || result === "projection_identity_mismatch"
+      ? reload() : context;
+  }
+
+  private async runManualCompaction(profile: ExecutionProfile, run: QueuedRun, signal: AbortSignal) {
+    const confirmed = await this.confirmPendingCompaction(run);
+    if (confirmed === "not_committed" || this.compactionSlots.get(run)?.state === "generating") return { kind: "busy" } as const;
+    if (this.compactionSlots.get(run)?.state === "ready") {
+      const context = await this.readModelContext(run);
+      const result = await this.useReadyCompaction(profile, run, context, signal, true);
+      if (result === "updated") return { kind: "committed" } as const;
+      if (result === "incompatible" || result === "projection_identity_mismatch" || result === "unsafe_boundary") return { kind: "incompatible" } as const;
+      if (result === "coordinates_changed") return { kind: "skipped", reason: "cas_conflict" } as const;
+    }
+    const slot = this.compactionSlots.reserve(run);
+    if (!slot) return { kind: "busy" } as const;
+    try {
+      return await this.compactionExecutor(run).executeManual({ profile,
+        workspaceId: run.workspaceId, sessionId: run.sessionId, runId: run.runId, abortSignal: signal,
+        onUncertainCommit: request => { this.compactionSlots.replace(run, slot, { state: "submitting", request }); },
+      });
+    } finally {
+      this.compactionSlots.replace(run, slot);
+    }
   }
 
   protected async generateSingleCallSummary(params: {
@@ -2813,29 +2900,30 @@ export class AgentRunner {
     return generateSingleCallText(params.profile, params.input, { disableSdkRetries: true });
   }
 
-  /** A finite FIFO snapshot: at most 8 candidates, one actual request. */
-  private async prepareInteractiveModelStep(params: { profile: ExecutionProfile; run: QueuedRun; context: PromptContext; signal: AbortSignal; recovering: boolean }) {
-    const { profile, run, signal } = params;
-    const scope = { workspaceId: run.workspaceId, sessionId: run.sessionId, runId: run.runId };
+  private async evaluateInteractiveModelContext(profile: ExecutionProfile, run: QueuedRun, context: PromptContext) {
     const runtimeOptions = buildModelRuntimeOptions(profile);
     const raw = toRecordObject(profile.model.options) ?? {};
     const rawAiSdk = toRecordObject(raw.aiSdk) ?? {};
     const reserve = queueOutputReservation(profile.model.contextWindowTokens, rawAiSdk.maxOutputTokens, raw.maxOutputTokens);
     runtimeOptions.aiSdk.maxOutputTokens = reserve;
     const adapter = this.providerConversationStateAdapterRegistry.resolve(profile);
-    const evaluate = async (context: PromptContext) => {
-      const invocation = adapter?.prepareInvocation({ profile, messages: context.messages as ModelMessage[], history: context.providerReplay, providerOptions: runtimeOptions.providerOptions });
-      const providerMessages = (invocation?.messages ?? context.messages).filter(message => message.role !== "assistant" || message.content.length > 0);
-      const toolDefinitions = [...await this.toolRegistry.listTools({ profile, promptContext: context, apiClient: this.apiClient })].sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
-      const imageBudget: BudgetImage[] = [];
-      const materialized = await materializePromptAttachments({ messages: providerMessages as PromptContext["messages"], attachmentStorage: this.attachmentStorage, run,
-        providerNpm: profile.provider.npm, interactiveInput: context.interactiveInput, imageBudget });
-      const view = buildQueueInputSnapshotView({ system: context.system,
-        messages: materialized, tools: toolDefinitions, providerReplay: [], images: imageBudget });
-      // Validate and bind the complete request before injecting any queued input.
-      const snapshotHash = queueInputSnapshotHash({ view, reserve, providerId: profile.provider.id, modelId: profile.model.id });
-      return { context, runtimeOptions, adapter, invocation, providerMessages, toolDefinitions, materialized, snapshotHash };
-    };
+    const invocation = adapter?.prepareInvocation({ profile, messages: context.messages as ModelMessage[], history: context.providerReplay, providerOptions: runtimeOptions.providerOptions });
+    const providerMessages = (invocation?.messages ?? context.messages).filter(message => message.role !== "assistant" || message.content.length > 0);
+    const toolDefinitions = [...await this.toolRegistry.listTools({ profile, promptContext: context, apiClient: this.apiClient })].sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+    const imageBudget: BudgetImage[] = [];
+    const materialized = await materializePromptAttachments({ messages: providerMessages as PromptContext["messages"], attachmentStorage: this.attachmentStorage, run,
+      providerNpm: profile.provider.npm, interactiveInput: context.interactiveInput, imageBudget });
+    const view = buildQueueInputSnapshotView({ system: context.system,
+      messages: materialized, tools: toolDefinitions, providerReplay: [], images: imageBudget });
+    // Validate and bind the complete request before injecting any queued input.
+    const snapshotHash = queueInputSnapshotHash({ view, reserve, providerId: profile.provider.id, modelId: profile.model.id });
+    return { context, runtimeOptions, adapter, invocation, providerMessages, toolDefinitions, materialized, snapshotHash };
+  }
+
+  /** A finite FIFO snapshot: at most 8 candidates, one actual request. */
+  private async prepareInteractiveModelStep(params: { profile: ExecutionProfile; run: QueuedRun; context: PromptContext; signal: AbortSignal; recovering: boolean }) {
+    const { profile, run, signal } = params;
+    const scope = { workspaceId: run.workspaceId, sessionId: run.sessionId, runId: run.runId };
     for (let preparationAttempt = 0; preparationAttempt < 3; preparationAttempt++) {
       let prepared: AgentApiPrepareInteractiveInputResponse | null = null;
       if (!params.recovering) {
@@ -2880,7 +2968,7 @@ export class AgentRunner {
         interactiveInput: { ...policy, inputReceiptIds: [...policy.inputReceiptIds, ...candidates.map(item => item.receipt.id)], inputs: [...policy.inputs, ...candidates.map(candidate => ({
           receiptId: candidate.receipt.id, messageId: `message-queued-${candidate.receipt.id}`, currentRunInput: true,
           attachments: candidate.attachments.map(image => ({ attachmentId: image.id, byteSha256: image.byteSha256, byteSize: image.byteSize })) }))] } };
-      const frozen = await evaluate(context);
+      const frozen = await this.evaluateInteractiveModelContext(profile, run, context);
       if (candidates.length > 0 && prepared) {
         const request = { ...scope, operationId: newSortableId("queue-inject"), expectedHeadMessageId: base.headMessageId,
           expectedRevision: base.sessionRevision, receiptIds: candidates.map(item => item.receipt.id), preparationSnapshotHash: prepared.preparationSnapshotHash,
@@ -2930,87 +3018,92 @@ export class AgentRunner {
     if (frozen) context = frozen.context;
     let inputBinding = frozen?.binding;
     const sharedPreparationStartedAt = params.contextPreparationMs != null ? this.preparationNowMsFn() : null;
-    const conversationStateAdapter = frozen ? frozen.adapter : this.providerConversationStateAdapterRegistry.resolve(profile);
     const model = createLanguageModel(profile);
-    const runtimeOptions = frozen?.runtimeOptions ?? buildModelRuntimeOptions(profile);
     const turnId = newSortableId("turn");
-    const preparedInvocation = frozen ? frozen.invocation : conversationStateAdapter?.prepareInvocation({
-      profile,
-      messages: context.messages as ModelMessage[],
-      history: context.providerReplay,
-      providerOptions: runtimeOptions.providerOptions,
-    });
-    const preparedProviderOptions = preparedInvocation?.providerOptions ?? runtimeOptions.providerOptions;
-    const includeRawChunks = preparedInvocation?.includeRawChunks === true;
-    // API keeps empty Assistant placeholders only to preserve replay ordinals. The Adapter
-    // consumes those indexes first; after recovery, no Provider may receive an empty Assistant.
-    const providerMessages = (preparedInvocation?.messages ?? context.messages).filter((message) =>
-      message.role !== "assistant" || message.content.length > 0);
+    const prepareAttempt = async (context: PromptContext, frozen?: Awaited<ReturnType<AgentRunner["evaluateInteractiveModelContext"]>>) => {
+      const conversationStateAdapter = frozen ? frozen.adapter : this.providerConversationStateAdapterRegistry.resolve(profile);
+      const runtimeOptions = frozen?.runtimeOptions ?? buildModelRuntimeOptions(profile);
+      const preparedInvocation = frozen ? frozen.invocation : conversationStateAdapter?.prepareInvocation({
+        profile, messages: context.messages as ModelMessage[], history: context.providerReplay, providerOptions: runtimeOptions.providerOptions,
+      });
+      const preparedProviderOptions = preparedInvocation?.providerOptions ?? runtimeOptions.providerOptions;
+      const includeRawChunks = preparedInvocation?.includeRawChunks === true;
+      // Filter empty placeholders only after their ordinals were used for Provider replay.
+      const providerMessages = (preparedInvocation?.messages ?? context.messages).filter((message) =>
+        message.role !== "assistant" || message.content.length > 0);
+      const toolDefinitions = frozen?.toolDefinitions ?? await this.toolRegistry.listTools({
+        profile,
+        promptContext: context,
+        apiClient: this.apiClient
+      });
+      const toolSet: RuntimeToolSet = {};
+      for (const item of toolDefinitions) {
+        toolSet[item.name] = tool({
+          description: item.description,
+          inputSchema: jsonSchema(item.inputSchema)
+        });
+      }
+      // 当前 turn 的 availableToolNames 是 builtin + MCP 合并后的快照；pendingTools 执行阶段必须严格按该快照校验，避免越权执行旧工具。
+      // TODO(plugin-phase2): 若后续 provider 引入缓存/热更新，需要把该快照显式透传到执行阶段，而不是仅从 promptContext 重新推导。
+      const availableToolNames = new Set<string>(Object.keys(toolSet));
 
+      const requestBase: RuntimeStreamRequest = {
+        model,
+        system: context.system || undefined,
+        messages: [], // Media must be opened anew for each attempt, not stored in the shared request.
+        tools: toolSet,
+        // Historical system messages and compaction summaries are intentional.
+        allowSystemInMessages: true,
+        ...runtimeOptions.aiSdk,
+        maxRetries: 0,
+      };
+      if (Object.keys(preparedProviderOptions).length > 0 || profile.provider.npm === "@ai-sdk/openai") {
+        const providerOptions = buildProviderOptionsWithPromptCacheKey({
+            providerNpm: profile.provider.npm,
+            sessionId: run.sessionId,
+            providerOptions: preparedProviderOptions
+          });
+        const jsonProviderOptions: Record<string, JSONValue> = {};
+        for (const [key, value] of Object.entries(providerOptions)) {
+          const jsonValue = toJsonValue(value);
+          if (jsonValue !== undefined) jsonProviderOptions[key] = jsonValue;
+        }
+        requestBase.providerOptions = {
+          [runtimeOptions.providerKey]: jsonProviderOptions,
+        };
+      }
+      // 自定义重试策略由本文件控制,禁用 AI SDK 内建重试避免双重重试。
+      if (includeRawChunks) requestBase.includeRawChunks = true;
+
+      const materializedMessages = frozen?.materialized ?? await materializePromptAttachments({
+        messages: providerMessages as PromptContext["messages"],
+        attachmentStorage: this.attachmentStorage,
+        run,
+        providerNpm: profile.provider.npm,
+      });
+      return { requestBase, availableToolNames, materializedMessages, conversationStateAdapter, preparedInvocation };
+    };
     const modelIdleTimeoutMs = Math.max(0, Math.floor(profile.runtime.modelIdleTimeoutMs));
     const modelTotalTimeoutMs = Math.max(0, Math.floor(profile.runtime.modelTotalTimeoutMs));
     const modelRequestMaxRetries = normalizeModelRequestMaxRetries(profile.runtime.modelRequestMaxRetries);
     const modelRequestRetryBackoffMaxMs = normalizeRetryBackoffMaxMs(profile.runtime.modelRequestRetryBackoffMaxMs);
 
-    const toolDefinitions = frozen?.toolDefinitions ?? await this.toolRegistry.listTools({
-      profile,
-      promptContext: context,
-      apiClient: this.apiClient
-    });
-    const toolSet: RuntimeToolSet = {};
-    for (const item of toolDefinitions) {
-      toolSet[item.name] = tool({
-        description: item.description,
-        inputSchema: jsonSchema(item.inputSchema)
-      });
-    }
-    // 当前 turn 的 availableToolNames 是 builtin + MCP 合并后的快照；pendingTools 执行阶段必须严格按该快照校验，避免越权执行旧工具。
-    // TODO(plugin-phase2): 若后续 provider 引入缓存/热更新，需要把该快照显式透传到执行阶段，而不是仅从 promptContext 重新推导。
-    const availableToolNames = new Set<string>(Object.keys(toolSet));
 
-    const requestBase: RuntimeStreamRequest = {
-      model,
-      system: context.system || undefined,
-      messages: [], // Media must be opened anew for each attempt, not stored in the shared request.
-      tools: toolSet,
-      // Historical system messages and compaction summaries are intentional.
-      allowSystemInMessages: true,
-      ...runtimeOptions.aiSdk,
-      maxRetries: 0,
-    };
-    if (Object.keys(preparedProviderOptions).length > 0 || profile.provider.npm === "@ai-sdk/openai") {
-      const providerOptions = buildProviderOptionsWithPromptCacheKey({
-          providerNpm: profile.provider.npm,
-          sessionId: run.sessionId,
-          providerOptions: preparedProviderOptions
-        });
-      const jsonProviderOptions: Record<string, JSONValue> = {};
-      for (const [key, value] of Object.entries(providerOptions)) {
-        const jsonValue = toJsonValue(value);
-        if (jsonValue !== undefined) jsonProviderOptions[key] = jsonValue;
-      }
-      requestBase.providerOptions = {
-        [runtimeOptions.providerKey]: jsonProviderOptions,
-      };
-    }
-    // 自定义重试策略由本文件控制,禁用 AI SDK 内建重试避免双重重试。
-    if (includeRawChunks) requestBase.includeRawChunks = true;
-
-    // Preflight the first attempt before creating the Assistant item. Subsequent attempts
-    // reconstruct their media from disk after the Provider failure and retry delay.
-    let firstAttemptMessages: ModelMessage[] | null = frozen?.materialized ?? await materializePromptAttachments({
-      messages: providerMessages as PromptContext["messages"],
-      attachmentStorage: this.attachmentStorage,
-      run,
-      providerNpm: profile.provider.npm,
-    });
-    let attemptDebugRequest = projectAssistantDebugRecord({ status: "running", request: { ...requestBase, messages: firstAttemptMessages } }).request;
-
-    // Stop before Assistant control-plane writes; shared work belongs only to attempt one.
-    const sharedPreparationMs = sharedPreparationStartedAt === null
-      ? null
+    let attempt = await prepareAttempt(context, frozen ?? undefined);
+    const debugAttempt = () => projectAssistantDebugRecord({ status: "running", request: { ...attempt.requestBase, messages: attempt.materializedMessages } }).request;
+    let attemptDebugRequest = debugAttempt();
+    const sharedPreparationMs = sharedPreparationStartedAt === null ? null
       : params.contextPreparationMs! + this.preparationNowMsFn() - sharedPreparationStartedAt;
 
+    const createAssistant = async (messageId: string, retry = false) => {
+      const request = {
+        workspaceId: run.workspaceId, sessionId: run.sessionId, runId: run.runId, messageId,
+        ...(inputBinding ? { inputBinding } : {}),
+        ...(retry ? { retry: { expectedHeadMessageId: context.headMessageId, expectedRevision: context.sessionRevision } } : {}),
+        createdAt: this.nowMsFn(),
+      };
+      await this.retryIdempotentControlWrite("create streaming assistant", signal, () => this.apiClient.createStreamingAssistant(request));
+    };
     let assistantMessageId: string;
     if (recoveryContinuation.messageId) {
       const previous = context.interactiveInput?.activeAssistantBinding;
@@ -3046,17 +3139,7 @@ export class AgentRunner {
       }
     } else {
       assistantMessageId = newSortableId("message");
-      const request = {
-        workspaceId: run.workspaceId,
-        sessionId: run.sessionId,
-        runId: run.runId,
-        messageId: assistantMessageId,
-        ...(inputBinding ? { inputBinding } : {}),
-        createdAt: this.nowMsFn(),
-      };
-      await this.retryIdempotentControlWrite("create streaming assistant", signal, async () =>
-        await this.apiClient.createStreamingAssistant(request),
-      );
+      await createAssistant(assistantMessageId);
     }
 
     const assistantStreamFlushIntervalMs = 1_000;
@@ -3102,7 +3185,7 @@ export class AgentRunner {
     const activeStreamParts = new Map<string, string>();
     let lastStreamType: "text" | "reasoning" | null = null;
     const localStreamPartId = (type: "text" | "reasoning", id: string, start = false) => {
-      if (!conversationStateAdapter?.scopeStreamPartIds || id.startsWith(`${assistantMessageId}:part:`)) return id;
+      if (!attempt.conversationStateAdapter?.scopeStreamPartIds || id.startsWith(`${assistantMessageId}:part:`)) return id;
       if (id.startsWith(`${assistantMessageId}:stream:`)) return id;
       if (lastStreamType !== type) activeStreamParts.clear();
       lastStreamType = type;
@@ -3339,20 +3422,8 @@ export class AgentRunner {
       pendingFlush = true;
     };
 
-    const replaceAssistantForRetry = async (notice: { runNoticeText: string; modelRequestError: AgentModelRequestError; retryCount: number; nextRetryAt: number | null }) => {
-      const oldMessageId = assistantMessageId;
-      const newMessageId = newSortableId("message");
-      const request = {
-        workspaceId: run.workspaceId, sessionId: run.sessionId, runId: run.runId,
-        oldMessageId, newMessageId,
-        ...(inputBinding ? { inputBinding: { ...inputBinding, mode: "retry_same_input" as const } } : {}),
-        runNoticeText: notice.runNoticeText, modelRequestError: notice.modelRequestError,
-        retryCount: notice.retryCount, nextRetryAt: notice.nextRetryAt, createdAt: this.nowMsFn()
-      };
-      await this.retryControlWrite("replace streaming assistant", signal, async () =>
-        await this.apiClient.replaceStreamingAssistant(request)
-      );
-      assistantMessageId = newMessageId;
+    let retryDelayMs = 0;
+    const resetFailedAttempt = () => {
       orderedParts = [];
       activeStreamParts.clear();
       lastStreamType = null;
@@ -3369,34 +3440,55 @@ export class AgentRunner {
       if (signal.aborted) {
         return { aborted: true as const, assistantMessageId };
       }
+      if (retryCount > 0 && (!await this.modelRetrySleepFn(retryDelayMs, signal) || signal.aborted)) {
+        return { aborted: true as const, assistantMessageId };
+      }
       // Retry attempts sample independently; never charge them the shared preparation again.
       const preparationSampled = retryCount === 0 ? sharedPreparationMs !== null : this.preparationRandomFn() < REQUEST_PREPARATION_SAMPLE_RATE;
-      const attemptPreparationStartedAt = preparationSampled ? this.preparationNowMsFn() : null;
-      if (retryCount > 0 && toolSet.subtask && !inputBinding) {
-        // Refresh only the dynamic candidate description, preserving this turn's
-        // tool/schema, conversation-state, and availableToolNames snapshots.
-        const refreshedContext = await this.apiClient.getPromptContext({
-          workspaceId: run.workspaceId,
-          sessionId: run.sessionId,
-          runId: run.runId,
+      let attemptPreparationStartedAt = preparationSampled && retryCount === 0 ? this.preparationNowMsFn() : null;
+      let retryPreparationMs: number | null = null;
+      if (retryCount > 0) {
+        // The failed attempt's Parts are kept on the superseded message for inspection,
+        // not in the effective history or the next Provider replay.
+        const discard = { workspaceId: run.workspaceId, sessionId: run.sessionId, runId: run.runId,
+          messageId: assistantMessageId, updatedAt: this.nowMsFn() };
+        const discardOperation = "discard failed streaming assistant";
+        const discarded = await this.retryIdempotentControlWrite(discardOperation, signal, async () => {
+          const receipt = await this.apiClient.discardStreamingAssistant(discard);
+          if (receipt?.result !== "updated" && receipt?.result !== "ignored" && receipt?.result !== "missing") {
+            const { method, path } = AgentApiEndpoints.discardStreamingAssistant;
+            throw new InternalRpcInvalidResponseError({ method, endpoint: path, stage: "schema" });
+          }
+          return receipt.result;
         });
-        const subtask = refreshedContext.tools.find((item) => item.name === "subtask");
-        if (!subtask) throw new Error("subtask tool description is unavailable during model retry");
-        requestBase.tools = {
-          ...toolSet,
-          subtask: { ...toolSet.subtask, description: subtask.description },
+        if (discarded === "ignored") throw new FencedWriteIgnoredError(discardOperation);
+        if (discarded === "missing") throw new FencedWriteMissingError(discardOperation);
+        const reload = () => {
+          if (preparationSampled) attemptPreparationStartedAt = this.preparationNowMsFn();
+          return this.readModelContext(run);
         };
+        context = await reload();
+        if (context.pendingTools.length) throw new FencedWriteIgnoredError("model retry boundary changed");
+        context = await this.maybeApplyReadyCompaction(profile, run, context, signal, reload);
+        if (signal.aborted) return { aborted: true as const, assistantMessageId };
+        if (context.pendingTools.length) throw new FencedWriteIgnoredError("model retry boundary changed");
+        let retryFrozen: Awaited<ReturnType<AgentRunner["evaluateInteractiveModelContext"]>> | undefined;
+        if (inputBinding) {
+          const nextIds = context.interactiveInput?.interactive ? context.interactiveInput.inputReceiptIds : null;
+          if (!nextIds || canonicalQueueInputJson([...nextIds].sort()) !== canonicalQueueInputJson([...inputBinding.inputReceiptIds].sort())) {
+            throw new ControlWritePermanentError("rebind retry input", new Error("Injected input set changed"));
+          }
+          retryFrozen = await this.evaluateInteractiveModelContext(profile, run, context);
+          inputBinding = { ...inputBinding, inputReceiptIds: nextIds, inputRevision: context.sessionRevision, snapshotHash: retryFrozen.snapshotHash };
+        }
+        attempt = await prepareAttempt(context, retryFrozen);
+        if (attemptPreparationStartedAt !== null) retryPreparationMs = Math.max(0, Math.round(this.preparationNowMsFn() - attemptPreparationStartedAt));
+        assistantMessageId = newSortableId("message");
+        await createAssistant(assistantMessageId, true);
+        resetFailedAttempt();
       }
-      // Preparation errors are local failures: never enter the Provider retry catch below.
-      // The conversation-state adapter ran exactly once on the original assistant ordinals.
-      const materializedMessages = frozen?.materialized ?? firstAttemptMessages ?? await materializePromptAttachments({
-        messages: providerMessages as PromptContext["messages"],
-        attachmentStorage: this.attachmentStorage,
-        run,
-        providerNpm: profile.provider.npm,
-      });
-      firstAttemptMessages = null;
-      attemptDebugRequest = projectAssistantDebugRecord({ status: "running", request: { ...requestBase, messages: materializedMessages } }).request;
+      const { requestBase, materializedMessages, conversationStateAdapter, preparedInvocation, availableToolNames } = attempt;
+      if (retryCount > 0) attemptDebugRequest = debugAttempt();
 
       // 用独立 controller 承载“用户取消”和“空闲/总超时”中止。
       // 仅将“用户取消”(signal.aborted)视为 run cancelled。
@@ -3451,9 +3543,8 @@ export class AgentRunner {
         messages: materializedMessages
       } satisfies RuntimeStreamRequest;
 
-      const requestPreparationMs = attemptPreparationStartedAt === null ? null : Math.max(0, Math.round(
-        (retryCount === 0 ? sharedPreparationMs! : 0) + this.preparationNowMsFn() - attemptPreparationStartedAt,
-      ));
+      const requestPreparationMs = retryCount > 0 ? retryPreparationMs
+        : attemptPreparationStartedAt === null ? null : Math.max(0, Math.round(sharedPreparationMs! + this.preparationNowMsFn() - attemptPreparationStartedAt));
       const analyticsModelStartedAt = this.nowMsFn();
       const analyticsAttemptNo = retryCount + 1;
       const analyticsModelCallId = newSortableId("model");
@@ -3684,7 +3775,6 @@ export class AgentRunner {
         } else if (idleTimedOut) {
           err = new Error(`model idle timeout after ${modelIdleTimeoutMs}ms`);
         }
-        if (inputBinding && collectErrorCodes(err).some(code => CONTEXT_LIMIT_ERROR_CODES.has(code))) throw new QueueInputBudgetError("provider_context_too_large");
         const message = safeErrorSummary(err);
         const modelRequestError = buildModelRequestError(err, {
           secrets: [profile.provider.options.apiKey ?? ""],
@@ -3712,24 +3802,13 @@ export class AgentRunner {
           const noticeText = `Request failed, retrying in ${Math.floor(delayMs / 1000)}s (attempt ${retryAttempt}): ${message}`;
           const nextRetryAt = this.nowMsFn() + delayMs;
           retryCount = retryAttempt;
-          if (attemptProducedOutput()) {
-            await flushAssistant(true, false);
-            await replaceAssistantForRetry({
-              runNoticeText: noticeText,
-              modelRequestError,
-              retryCount: retryAttempt,
-              nextRetryAt
-            });
-          } else {
-            const request = {
-              workspaceId: run.workspaceId, sessionId: run.sessionId, runId: run.runId,
-              runNoticeText: noticeText, modelRequestError, retryCount: retryAttempt, nextRetryAt, updatedAt: this.nowMsFn()
-            };
-            await this.retryControlWrite("update retry notice", signal, async () =>
-              await this.apiClient.updateRunNotice(request)
-            );
-            retryNoticePendingClear = true;
-          }
+          if (attemptProducedOutput()) await flushAssistant(true, false);
+          const request = {
+            workspaceId: run.workspaceId, sessionId: run.sessionId, runId: run.runId,
+            runNoticeText: noticeText, modelRequestError, retryCount: retryAttempt, nextRetryAt, updatedAt: this.nowMsFn(),
+          };
+          await this.retryControlWrite("update retry notice", signal, () => this.apiClient.updateRunNotice(request));
+          retryNoticePendingClear = true;
 
           await writeAssistantDebugRecord({
             logger: this.logger,
@@ -3752,10 +3831,7 @@ export class AgentRunner {
             }
           });
 
-          const continueRunning = await this.modelRetrySleepFn(delayMs, signal);
-          if (!continueRunning) {
-            return { aborted: true as const, assistantMessageId };
-          }
+          retryDelayMs = delayMs;
           continue;
         }
       } finally {
@@ -3926,7 +4002,7 @@ export class AgentRunner {
         terminalIntentPersisted: terminalAssistant && !interactiveContinue,
         interactiveContinue,
         hasVisibleText,
-        availableToolNames: recognizedCalls.length > 0 ? availableToolNames : undefined
+        availableToolNames: recognizedCalls.length > 0 ? attempt.availableToolNames : undefined
       };
     } catch (err) {
       if (interactiveDecisionCommitted && interactiveContinue) return { aborted: false as const, toolCallCount: 0, assistantMessageId,
@@ -3956,7 +4032,10 @@ export class AgentRunner {
     let terminalConvergenceAttempts = 0;
     const terminalCode = (status: TerminalStatus) => {
       if (status === "cancelled") return "run_cancelled" as const;
-      if (run.runKind === "manual_compaction") return status === "completed" ? "compaction_completed" as const : "compaction_failed" as const;
+      if (run.runKind === "manual_compaction") {
+        if (status === "completed") throw new Error("manual compaction success requires an atomic summary commit");
+        return "compaction_failed" as const;
+      }
       if (run.runKind === "subtask") return status === "completed" ? "subtask_completed" as const : "subtask_failed" as const;
       return status === "completed" ? "run_completed" as const : "run_failed" as const;
     };
@@ -4052,7 +4131,7 @@ export class AgentRunner {
         runId: run.runId,
         updatedAt: nowMs(),
       });
-      let profile = await this.apiClient.getExecutionProfile({
+      const profile = await this.apiClient.getExecutionProfile({
         workspaceId: run.workspaceId,
         sessionId: run.sessionId,
         runId: run.runId
@@ -4065,9 +4144,9 @@ export class AgentRunner {
 
       // 手动压缩: 仅执行一次 compaction,不进入正常 step 循环.
       if (run.runKind === "manual_compaction") {
-        const compacted = await this.executeCompaction({ mode: "manual", profile, run, signal });
+        const compacted = await this.runManualCompaction(profile, run, signal);
         if (compacted.kind === "committed") {
-          await finishOnce("completed", { intentAlreadyPersisted: true });
+          await finishOnce({ status: "completed", code: "compaction_completed", detail: null }, { intentAlreadyPersisted: true });
           return;
         }
         if (compacted.kind === "failed" && compacted.reason === "commit_outcome_uncertain") {
@@ -4076,6 +4155,10 @@ export class AgentRunner {
         }
         if (signal.aborted) {
           await finishOnce("cancelled");
+          return;
+        }
+        if (compacted.kind === "busy" || compacted.kind === "incompatible") {
+          await finishOnce({ status: "failed", code: compacted.kind === "busy" ? "compaction_background_in_progress" : "compaction_background_incompatible", detail: null });
           return;
         }
         if (compacted.kind === "skipped" && compacted.reason === "cas_conflict") throw new CompactionConflictError();
@@ -4131,14 +4214,11 @@ export class AgentRunner {
       // Only a successful tool-calling response in this Run can request compaction.
       // Wait for its tools to close, then consume the request exactly once.
       let autoCompactionPending = false;
+      let afterInteractiveContinue = false;
       while (!signal.aborted) {
         // Decide before reading context so unselected requests do not call the timing clock.
         const contextPreparationStartedAt = this.preparationRandomFn() < REQUEST_PREPARATION_SAMPLE_RATE ? this.preparationNowMsFn() : null;
-        let context = await this.apiClient.getPromptContext({
-          workspaceId: run.workspaceId,
-          sessionId: run.sessionId,
-          runId: run.runId
-        });
+        let context = await this.readModelContext(run);
 
         let contextPreparationMs = contextPreparationStartedAt === null
           ? null
@@ -4163,46 +4243,6 @@ export class AgentRunner {
           continue;
         }
 
-        if (autoCompactionPending && recoveryContinuation.messageId == null) {
-          autoCompactionPending = false;
-          const compacted = await this.executeCompaction({ mode: "proactive", profile, run, signal });
-          if (compacted.kind === "failed" && compacted.reason === "commit_outcome_uncertain") {
-            this.logger.warn(`compaction commit outcome uncertain; stop run without selecting terminal tuple: ${run.sessionId} ${run.runId}`);
-            return;
-          }
-          if ((compacted.kind === "failed" && compacted.reason !== "cancelled") || (compacted.kind === "unavailable" && compacted.reason === "deadline")) {
-            throw new Error(`proactive compaction failed: ${compacted.reason}`);
-          }
-          if (compacted.kind === "committed" || signal.aborted) {
-            if (signal.aborted) await finishOnce("cancelled");
-            continue;
-          }
-          if (compacted.kind === "skipped" && compacted.reason === "profile_changed") {
-            profile = await this.apiClient.getExecutionProfile({
-              workspaceId: run.workspaceId, sessionId: run.sessionId, runId: run.runId,
-            });
-          }
-          // Even a normal skip may have observed a newer session revision than
-          // the prompt snapshot above. Refresh once before the model step.
-          // Discard the old context and its sampling decision after compaction.
-          const refreshedPreparationStartedAt = this.preparationRandomFn() < REQUEST_PREPARATION_SAMPLE_RATE ? this.preparationNowMsFn() : null;
-          context = await this.apiClient.getPromptContext({
-            workspaceId: run.workspaceId, sessionId: run.sessionId, runId: run.runId,
-          });
-          contextPreparationMs = refreshedPreparationStartedAt === null
-            ? null
-            : this.preparationNowMsFn() - refreshedPreparationStartedAt;
-          if (context.pendingTools.length > 0) {
-            const pendingResult = await this.executePendingTools({ profile, run, context, signal });
-            if (pendingResult.paused || signal.aborted) {
-              if (signal.aborted) await finishOnce("cancelled");
-              return;
-            }
-            if (await stopForOrphanedRunningTools(context)) return;
-            continue;
-          }
-        }
-
         if (shouldStopForMaxSteps(step, LOOP_MAX_STEPS)) {
           if (context.interactiveInput?.interactive) {
             try { await this.apiClient.updateRunNotice({ workspaceId: run.workspaceId, sessionId: run.sessionId, runId: run.runId,
@@ -4211,6 +4251,23 @@ export class AgentRunner {
           await finishOnce("failed");
           return;
         }
+
+        if (recoveryContinuation.messageId == null && !afterInteractiveContinue && !signal.aborted) {
+          const reload = async () => {
+            const started = this.preparationRandomFn() < REQUEST_PREPARATION_SAMPLE_RATE ? this.preparationNowMsFn() : null;
+            const fresh = await this.readModelContext(run);
+            contextPreparationMs = started === null ? null : this.preparationNowMsFn() - started;
+            return fresh;
+          };
+          if (autoCompactionPending) {
+            autoCompactionPending = false;
+            if (await this.startBackgroundCompaction(profile, run, context, signal)) context = await reload();
+          }
+          context = await this.maybeApplyReadyCompaction(profile, run, context, signal, reload);
+          if (context.pendingTools.length > 0) continue;
+        }
+        if (signal.aborted) break;
+        afterInteractiveContinue = false;
 
         step += 1;
         const result = await this.runModelStep({
@@ -4246,7 +4303,7 @@ export class AgentRunner {
           pendingToolNamesSnapshot = result.availableToolNames;
           continue;
         }
-        if ("interactiveContinue" in result && result.interactiveContinue) { emptyResponseCount = 0; continue; }
+        if ("interactiveContinue" in result && result.interactiveContinue) { emptyResponseCount = 0; afterInteractiveContinue = true; continue; }
         if (result.hasVisibleText) {
           emptyResponseCount = 0;
           await finishOnce("completed");
@@ -4264,6 +4321,15 @@ export class AgentRunner {
     } catch (err) {
       if (terminalTuple) {
         this.logger.error(`terminal control failed after tuple selection: ${run.sessionId} ${run.runId}`);
+        return;
+      }
+      if (err instanceof InternalRpcHttpError && err.status === 404 && err.apiCode === "SESSION_NOT_FOUND") {
+        const slot = this.compactionSlots.get(run);
+        if (slot) this.compactionSlots.replace(run, slot);
+        return;
+      }
+      if (err instanceof CompactionCommitPendingError) {
+        this.logger.warn(`compaction commit outcome uncertain; stop run without selecting terminal tuple: ${run.sessionId} ${run.runId}`);
         return;
       }
       if (err instanceof TerminalAssistantOutcomeUncertainError) {

@@ -58,7 +58,7 @@ function releasedV27() {
   return db;
 }
 const stableTables = ["agent_session", "agent_message", "agent_message_part", "agent_tool_execution", "agent_run", "agent_client_request", "session_run_state", "agent_session_queue_control", "agent_attachment", "agent_user_message_receipt_attachment", "agent_attachment_publication_intent"];
-const snapshot = (db: Database.Database) => stableTables.map(table => ({ table, rows: db.prepare(`select * from ${table} order by rowid`).all() }));
+const snapshot = (db: Database.Database) => stableTables.map(table => ({ table, rows: (db.prepare(`select * from ${table} order by rowid`).all() as Record<string, unknown>[]).map(({ history_epoch: _epoch, compaction_commit_fingerprint: _fingerprint, ...row }) => row) }));
 
 test("v27 removes input-state columns and redundant maps while preserving history, snapshots, receipt identities and attachments", () => {
   const db = releasedV27();

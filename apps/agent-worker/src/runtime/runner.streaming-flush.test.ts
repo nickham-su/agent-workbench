@@ -743,7 +743,7 @@ test("runModelStep: context-limit 流错误走普通退避重试，且耗尽后�
 
     await assert.rejects(started.promise, /prompt too long/);
     assert.equal(started.streamRequests.length, 2);
-    assert.equal(started.discardRequests.length, 0);
+    assert.equal(started.discardRequests.length, 1);
     assert.equal(started.replacements.length, 0);
     assert.equal(started.runNoticeUpdates.filter((update) => String(update.runNoticeText).includes("Request failed, retrying")).length, 1);
   } finally {
@@ -788,10 +788,10 @@ test("processRun: context-limit 流错误重试成功时不执行 compaction", a
     const second = createControlledStream();
     const profile = { ...baseProfile(), runtime: { ...baseProfile().runtime, modelRequestMaxRetries: 1 } };
     const harness = createRunnerHarness({ streams: [first, second], profile });
-    const compactionModes: string[] = [];
-    (harness.runner as any).executeCompaction = async ({ mode }: { mode: string }) => {
-      compactionModes.push(mode);
-      return { kind: "committed" };
+    let freezeReads = 0;
+    (harness.runner as any).apiClient.getCompactionSource = async () => {
+      freezeReads++;
+      return { outcome: "stale" };
     };
 
     const processing = (harness.runner as any).processRun(baseRun(), new AbortController().signal);
@@ -800,7 +800,7 @@ test("processRun: context-limit 流错误重试成功时不执行 compaction", a
     await second.finish();
     await processing;
 
-    assert.deepEqual(compactionModes, []);
+    assert.equal(freezeReads, 0);
     assert.equal(harness.streamRequests.length, 2);
     assert.equal(harness.completions.length, 1);
   } finally {
@@ -808,11 +808,11 @@ test("processRun: context-limit 流错误重试成功时不执行 compaction", a
   }
 });
 
-test("manual and proactive compaction retry notices contain only attempts and delay; proactive clears before the model step", async () => {
+test("only manual compaction publishes a retry notice, containing just attempt and delay", async () => {
   const originalSetTimeout = globalThis.setTimeout;
   (globalThis as any).setTimeout = ((handler: (...args: any[]) => void, _ms?: number, ...args: any[]) => originalSetTimeout(handler, 0, ...args)) as typeof setTimeout;
   try {
-    for (const mode of ["manual", "proactive"] as const) {
+    {
       const noticeRpcOptions: Array<{ abortSignal?: AbortSignal; timeoutMs?: number } | undefined> = [];
       const harness = createRunnerHarness({ profile: {
         ...testProfile,
@@ -820,31 +820,15 @@ test("manual and proactive compaction retry notices contain only attempts and de
       } as any, onNoticeRpc: (options) => { noticeRpcOptions.push(options); } });
       const api = (harness.runner as any).apiClient;
       api.getCompactionSource = async () => testSource({ texts: ["x".repeat(100_000), "recent"] });
-      api.commitCompactionWithTerminalIntent = async () => ({ result: "updated", summaryMessageId: "summary" });
+      api.commitCompactionWithTerminalIntent = async (request: { messageId: string }) => ({ result: "updated", summaryMessageId: request.messageId });
       let calls = 0;
       (harness.runner as any).generateSingleCallSummary = async () => {
         calls += 1;
         if (calls === 1) throw new Error("private provider response and credential");
         return { text: "brief summary" };
       };
-      let modelSteps = 0;
-      if (mode === "proactive") {
-        let compactOnce = true;
-        (harness.runner as any).shouldAutoCompact = () => {
-          if (!compactOnce) return false;
-          compactOnce = false;
-          return true;
-        };
-        (harness.runner as any).runModelStep = async () => {
-          modelSteps += 1;
-          if (modelSteps === 1) return { aborted: false, toolCallCount: 1, responseTotalTokens: 80_000 };
-          assert.equal(harness.runNoticeUpdates.at(-1)?.runNoticeText, "");
-          return { aborted: false, toolCallCount: 0, hasVisibleText: true, terminalIntentPersisted: false };
-        };
-      }
-      await (harness.runner as any).processRun({ ...baseRun(), ...(mode === "manual" ? { runKind: "manual_compaction" } : {}) }, new AbortController().signal);
+      await (harness.runner as any).processRun({ ...baseRun(), runKind: "manual_compaction" }, new AbortController().signal);
       assert.equal(calls, 2);
-      assert.equal(modelSteps, mode === "proactive" ? 2 : 0);
       const retryNotices = harness.runNoticeUpdates.filter(({ runNoticeText }) => String(runNoticeText).includes("压缩上下文") && String(runNoticeText).includes("重试"));
       assert.equal(retryNotices.length, 1);
       assert.equal(retryNotices[0]?.compactionExpectedRevision, 7);
@@ -863,10 +847,7 @@ test("compaction notices are best-effort: permanent and transient notice errors 
   const originalSetTimeout = globalThis.setTimeout;
   (globalThis as any).setTimeout = ((handler: (...args: any[]) => void, _ms?: number, ...args: any[]) => originalSetTimeout(handler, 0, ...args)) as typeof setTimeout;
   try {
-    for (const mode of ["manual", "proactive"] as const) {
-      const failure = mode === "manual"
-        ? new InternalRpcHttpError({ method: "POST", endpoint: "/notice", status: 400 })
-        : new InternalRpcNetworkError({ method: "POST", endpoint: "/notice" });
+    for (const failure of [new InternalRpcHttpError({ method: "POST", endpoint: "/notice", status: 400 }), new InternalRpcNetworkError({ method: "POST", endpoint: "/notice" })]) {
       const harness = createRunnerHarness({
         profile: { ...testProfile, runtime: { ...testProfile.runtime, modelRequestMaxRetries: 2 } } as any,
         noticeResults: [failure],
@@ -878,90 +859,11 @@ test("compaction notices are best-effort: permanent and transient notice errors 
         attempts += 1;
         throw new Error("private provider response");
       };
-      if (mode === "proactive") {
-        (harness.runner as any).shouldAutoCompact = () => true;
-        (harness.runner as any).runModelStep = async () => ({ aborted: false, toolCallCount: 1, responseTotalTokens: 80_000 });
-      }
-      await (harness.runner as any).processRun({ ...baseRun(), ...(mode === "manual" ? { runKind: "manual_compaction" } : {}) }, new AbortController().signal);
-      assert.equal(attempts, 3, `${mode} must make the initial summary call and two configured retries`);
+      await (harness.runner as any).processRun({ ...baseRun(), runKind: "manual_compaction" }, new AbortController().signal);
+      assert.equal(attempts, 3, "make the initial summary call and two configured retries");
       assert.equal(harness.runNoticeUpdates.length, 1, "notice RPC must not retry without bound");
       assert.equal(harness.terminalCompletions.at(-1)?.status, "failed");
       assert.equal(JSON.stringify(harness.runNoticeUpdates).includes("private provider response"), false);
-    }
-  } finally {
-    globalThis.setTimeout = originalSetTimeout;
-  }
-});
-
-test("committed proactive compaction survives a failed notice cleanup and continues to the model", async () => {
-  const originalSetTimeout = globalThis.setTimeout;
-  (globalThis as any).setTimeout = ((handler: (...args: any[]) => void, _ms?: number, ...args: any[]) => originalSetTimeout(handler, 0, ...args)) as typeof setTimeout;
-  try {
-    const harness = createRunnerHarness({
-      profile: { ...testProfile, runtime: { ...testProfile.runtime, modelRequestMaxRetries: 1 } } as any,
-      noticeResults: [
-        { result: "updated" },
-        new InternalRpcNetworkError({ method: "POST", endpoint: "/notice" }),
-      ],
-    });
-    const api = (harness.runner as any).apiClient;
-    api.getCompactionSource = async () => testSource({ texts: ["x".repeat(100_000), "recent"] });
-    api.commitCompactionWithTerminalIntent = async () => ({ result: "updated", summaryMessageId: "summary" });
-    let attempts = 0;
-    (harness.runner as any).generateSingleCallSummary = async () => {
-      attempts += 1;
-      if (attempts === 1) throw new Error("private provider response");
-      return { text: "brief summary" };
-    };
-    let compactionTriggers = 0;
-    (harness.runner as any).shouldAutoCompact = () => ++compactionTriggers === 1;
-    let modelSteps = 0;
-    (harness.runner as any).runModelStep = async () => {
-      modelSteps += 1;
-      if (modelSteps === 1) return { aborted: false, toolCallCount: 1, responseTotalTokens: 80_000 };
-      return { aborted: false, toolCallCount: 0, hasVisibleText: true, terminalIntentPersisted: false };
-    };
-    await (harness.runner as any).processRun(baseRun(), new AbortController().signal);
-    assert.equal(attempts, 2);
-    assert.equal(modelSteps, 2);
-    assert.equal(harness.runNoticeUpdates.length, 2, "cleanup should try once, never retry forever");
-    assert.equal(harness.runNoticeUpdates[1]?.runNoticeText, "");
-    assert.equal(harness.terminalCompletions.at(-1)?.status, "completed");
-  } finally {
-    globalThis.setTimeout = originalSetTimeout;
-  }
-});
-
-test("processRun: fenced cleanup after confirmed commit stops stale Run without another model request or failed terminal", async () => {
-  const originalSetTimeout = globalThis.setTimeout;
-  (globalThis as any).setTimeout = ((handler: (...args: any[]) => void, _ms?: number, ...args: any[]) => originalSetTimeout(handler, 0, ...args)) as typeof setTimeout;
-  try {
-    for (const result of ["ignored", "missing"] as const) {
-      const warnings: string[] = [];
-      const harness = createRunnerHarness({
-        profile: { ...testProfile, runtime: { ...testProfile.runtime, modelRequestMaxRetries: 1 } } as any,
-        noticeResults: [{ result: "updated" }, { result }],
-        onWarning: (line) => { warnings.push(line); },
-      });
-      const api = (harness.runner as any).apiClient;
-      api.getCompactionSource = async () => testSource({ texts: ["x".repeat(100_000), "recent"] });
-      api.commitCompactionWithTerminalIntent = async () => ({ result: "updated", summaryMessageId: "summary" });
-      let calls = 0;
-      (harness.runner as any).generateSingleCallSummary = async () => {
-        if (++calls === 1) throw new Error("failed before retry notice");
-        return { text: "brief summary" };
-      };
-      (harness.runner as any).shouldAutoCompact = () => true;
-      let modelRequests = 0;
-      (harness.runner as any).runModelStep = async () => {
-        if (++modelRequests === 1) return { aborted: false, toolCallCount: 1, responseTotalTokens: 80_000 };
-        throw new Error("stale run requested model");
-      };
-      await (harness.runner as any).processRun(baseRun(), new AbortController().signal);
-      assert.equal(modelRequests, 1);
-      assert.equal(harness.terminalCompletions.length, 0);
-      assert.equal(harness.runNoticeUpdates.length, 2);
-      assert.equal(warnings.filter((line) => line.includes("cleanup fence lost")).length, 1);
     }
   } finally {
     globalThis.setTimeout = originalSetTimeout;
@@ -980,14 +882,8 @@ test("compaction notice fence loss is not silently ignored", async () => {
     api.getCompactionSource = async () => testSource({ texts: ["x".repeat(100_000), "recent"] });
     let attempts = 0;
     (harness.runner as any).generateSingleCallSummary = async () => { attempts += 1; throw new Error("summary failed"); };
-    (harness.runner as any).shouldAutoCompact = () => true;
-    let modelRequests = 0;
-    (harness.runner as any).runModelStep = async () => {
-      if (++modelRequests === 1) return { aborted: false, toolCallCount: 1, responseTotalTokens: 80_000 };
-      throw new Error("stale run requested model");
-    };
-    await (harness.runner as any).processRun(baseRun(), new AbortController().signal);
-    assert.equal(modelRequests, 1);
+    await (harness.runner as any).processRun({ ...baseRun(), runKind: "manual_compaction" }, new AbortController().signal);
+    assert.equal(harness.streamRequests.length, 0);
     assert.equal(harness.terminalCompletions.length, 0);
     assert.equal(attempts, 1);
   } finally {
@@ -1260,7 +1156,7 @@ test("runModelStep: tool-call step 前未达阈值文本会在 completed 中保�
   assert.equal(started.completions.some((item) => Array.isArray(item.executions) && (item.executions as Array<Record<string, unknown>>).some((execution) => execution.callPartId != null)), true);
 });
 
-test("runModelStep: 空输出重试复用同一 streaming Assistant，并清除重试提示", async () => {
+test("runModelStep: 空输出重试撤下旧 streaming Assistant 并清除重试提示", async () => {
   const originalSetTimeout = globalThis.setTimeout;
   (globalThis as any).setTimeout = ((handler: (...args: any[]) => void, _ms?: number, ...args: any[]) => originalSetTimeout(handler, 0, ...args)) as typeof setTimeout;
   try {
@@ -1274,7 +1170,7 @@ test("runModelStep: 空输出重试复用同一 streaming Assistant，并清除�
     const result = await started.promise;
 
     assert.equal(result.hasVisibleText, true);
-    assert.equal(started.createdMessages.length, 1);
+    assert.equal(started.createdMessages.length, 2);
     assert.equal(started.replacements.length, 0);
     assert.equal(started.completions.length, 1);
     const retryNotice = started.runNoticeUpdates.find((update) => String(update.runNoticeText ?? "").includes("Request failed, retrying"));
@@ -1329,7 +1225,7 @@ test("runModelStep: 重试成功后只上报最终 attempt 的 usage", async () 
   }
 });
 
-test("runModelStep: metadata-only 原生输出失败后替换 Assistant，后续成功不复用旧 attempt", async () => {
+test("runModelStep: metadata-only 原生输出失败后撤下 Assistant，后续成功不复用旧 attempt", async () => {
   const originalSetTimeout = globalThis.setTimeout;
   (globalThis as any).setTimeout = ((handler: (...args: any[]) => void, _ms?: number, ...args: any[]) => originalSetTimeout(handler, 0, ...args)) as typeof setTimeout;
   try {
@@ -1347,9 +1243,9 @@ test("runModelStep: metadata-only 原生输出失败后替换 Assistant，后续
     const result = await started.promise;
 
     assert.equal(result.hasVisibleText, true);
-    assert.equal(started.createdMessages.length, 1);
-    assert.equal(started.replacements.length, 1);
-    assert.notEqual(started.replacements[0]?.oldMessageId, started.replacements[0]?.newMessageId);
+    assert.equal(started.createdMessages.length, 2);
+    assert.equal(started.discardRequests.length, 1);
+    assert.notEqual(started.discardRequests[0]?.messageId, started.createdMessages[1]?.messageId);
     const replayFlush = started.flushes.find((flush) => flush.parts.some((part) => part.providerReplay != null));
     assert.ok(replayFlush);
     assert.deepEqual(replayFlush.parts, [{
@@ -1589,21 +1485,21 @@ for (const result of ["ignored", "missing"] as const) {
   });
 }
 
-test("partial retry replacement 原子写入 retry notice，且 ignored 不会开始下一次模型请求", async () => {
+test("partial retry 发布 retry notice，撤下失败节点被拒绝时不发下一请求", async () => {
   const originalSetTimeout = globalThis.setTimeout;
   (globalThis as any).setTimeout = ((handler: (...args: any[]) => void, _ms?: number, ...args: any[]) => originalSetTimeout(handler, 0, ...args)) as typeof setTimeout;
   try {
     const failed = createControlledStream();
     const next = createControlledStream();
-    const started = startRunModelStep({ streams: [failed, next], replaceResults: [{ result: "ignored" }] });
+    const started = startRunModelStep({ streams: [failed, next], discardResults: [{ result: "ignored" }] });
     await failed.push({ type: "text-delta", text: "partial" });
     await failed.push({ type: "error", error: new Error("request failed: 500") }).catch(() => undefined);
-    await assert.rejects(started.promise, /fenced write ignored: replace streaming assistant/);
-    assert.equal(started.replacements.length, 1);
-    assert.equal(typeof started.replacements[0]?.runNoticeText, "string");
-    assert.equal(started.replacements[0]?.retryCount, 1);
-    assert.equal(typeof started.replacements[0]?.nextRetryAt, "number");
-    assert.equal(started.runNoticeUpdates.length, 0);
+    await assert.rejects(started.promise, /fenced write ignored: discard failed streaming assistant/);
+    assert.equal(started.discardRequests.length, 1);
+    assert.equal(typeof started.runNoticeUpdates[0]?.runNoticeText, "string");
+    assert.equal(started.runNoticeUpdates[0]?.retryCount, 1);
+    assert.equal(typeof started.runNoticeUpdates[0]?.nextRetryAt, "number");
+    assert.equal(started.runNoticeUpdates.length, 1);
     assert.equal(started.streamRequests.length, 1);
   } finally {
     globalThis.setTimeout = originalSetTimeout;
@@ -1816,7 +1712,8 @@ for (const mode of ["idle", "total"] as const) {
     const runner = new AgentRunner({
       async createStreamingAssistant() { return { result: "updated" }; },
       async flushAssistantParts() { return { result: "updated" }; },
-      async replaceStreamingAssistant() { return { result: "updated", message: {} }; },
+      async discardStreamingAssistant() { return { result: "updated" }; },
+      async getPromptContext() { return baseContext(); },
       async completeAssistant() { return { result: "updated" }; },
       async completeTerminalAssistant() { return { result: "updated" }; },
       async updateRunNotice() { return { result: "updated" }; }
@@ -1886,9 +1783,9 @@ test("runModelStep: 部分 Text 失败先保存旧输出，再替代为新 Assis
     void successfulStream.finish();
     const result = await started.promise;
 
-    assert.equal(started.replacements.length, 1);
-    const oldMessageId = String(started.replacements[0]?.oldMessageId);
-    const newMessageId = String(started.replacements[0]?.newMessageId);
+    assert.equal(started.discardRequests.length, 1);
+    const oldMessageId = String(started.discardRequests[0]?.messageId);
+    const newMessageId = String(started.createdMessages[1]?.messageId);
     assert.notEqual(oldMessageId, newMessageId);
     assert.equal(started.flushes.some((flush) => flush.messageId === oldMessageId && flush.parts.some((part) => part.type === "text" && part.text === "partial output")), true);
     assert.equal(started.completions[0]?.messageId, newMessageId);
@@ -1913,7 +1810,7 @@ test("runModelStep: 部分 ToolCall 按 provider 顺序保存到 superseded Assi
     void successfulStream.finish();
     await started.promise;
 
-    const oldMessageId = String(started.replacements[0]?.oldMessageId);
+    const oldMessageId = String(started.discardRequests[0]?.messageId);
     const oldToolCalls = started.flushes
       .filter((flush) => flush.messageId === oldMessageId)
       .flatMap((flush) => flush.parts.filter((part) => part.type === "tool_call"));
@@ -1922,13 +1819,13 @@ test("runModelStep: 部分 ToolCall 按 provider 顺序保存到 superseded Assi
     assert.equal(started.completions.length, 1);
     const executions = started.completions[0]?.executions as Array<Record<string, unknown>>;
     assert.equal(executions.length, 1);
-    assert.equal(String(executions[0]?.callPartId).startsWith(`${started.replacements[0]?.newMessageId}:part:`), true);
+    assert.equal(String(executions[0]?.callPartId).startsWith(`${started.createdMessages[1]?.messageId}:part:`), true);
   } finally {
     globalThis.setTimeout = originalSetTimeout;
   }
 });
 
-test("runModelStep: partial retry replacement 分别保留旧新 Assistant 的有序 Part 和实际 execution 关联", async () => {
+test("runModelStep: partial retry 分别保留旧新 Assistant 的有序 Part 和实际 execution 关联", async () => {
   const originalSetTimeout = globalThis.setTimeout;
   (globalThis as any).setTimeout = ((handler: (...args: any[]) => void, _ms?: number, ...args: any[]) => originalSetTimeout(handler, 0, ...args)) as typeof setTimeout;
   try {
@@ -1945,8 +1842,8 @@ test("runModelStep: partial retry replacement 分别保留旧新 Assistant 的�
     await successfulStream.finish();
     await started.promise;
 
-    const oldMessageId = String(started.replacements[0]?.oldMessageId);
-    const newMessageId = String(started.replacements[0]?.newMessageId);
+    const oldMessageId = String(started.discardRequests[0]?.messageId);
+    const newMessageId = String(started.createdMessages[1]?.messageId);
     const oldParts = started.flushes.filter((flush) => flush.messageId === oldMessageId).at(-1)!.parts;
     const newParts = started.flushes.filter((flush) => flush.messageId === newMessageId).at(-1)!.parts;
     assert.deepEqual(oldParts.map((part) => part.type), ["text", "tool_call"]);
@@ -1972,8 +1869,8 @@ test("runModelStep: 部分 Reasoning 失败会替代消息，且下一次请求�
     void successfulStream.finish();
     await started.promise;
 
-    assert.equal(started.replacements.length, 1);
-    const oldMessageId = String(started.replacements[0]?.oldMessageId);
+    assert.equal(started.discardRequests.length, 1);
+    const oldMessageId = String(started.discardRequests[0]?.messageId);
     assert.equal(started.flushes.some((flush) => flush.messageId === oldMessageId && flush.parts.some((part) => part.type === "reasoning" && part.text === "private chain")), true);
     assert.equal(JSON.stringify(started.streamRequests[1]).includes("private chain"), false);
   } finally {
@@ -2023,6 +1920,8 @@ test("runModelStep 使用 Profile 的 120s 退避上限并在第六次重试等�
     let streamCalls = 0;
     const runner = new AgentRunner(
       {
+        async discardStreamingAssistant() { return { result: "updated" }; },
+        async getPromptContext() { return baseContext(); },
         async createStreamingAssistant() { return { result: "updated" }; },
         async flushAssistantParts() { return { result: "updated" }; },
         async completeTerminalAssistant() { return { result: "updated" }; },
@@ -2292,7 +2191,7 @@ test("runModelStep: 未知工具的 function identity 不允许 replay-only Assi
   assert.equal(started.completions.length, 0);
 });
 
-test("runModelStep: replacement 不继承旧 Attempt 的 replay-only 完成权限", async () => {
+test("runModelStep: retry 不继承旧 Attempt 的 replay-only 完成权限", async () => {
   const controller = new AbortController();
   const originalSetTimeout = globalThis.setTimeout;
   (globalThis as unknown as { setTimeout: typeof setTimeout }).setTimeout = ((handler: (...args: unknown[]) => void, _ms?: number, ...args: unknown[]) => originalSetTimeout(handler, 0, ...args)) as typeof setTimeout;
@@ -2307,7 +2206,7 @@ test("runModelStep: replacement 不继承旧 Attempt 的 replay-only 完成权�
     });
     await first.push({ type: "raw", rawValue: { type: "response.failed", response: {} } });
     await first.finish();
-    while (started.replacements.length === 0) await new Promise<void>((resolve) => originalSetTimeout(resolve, 0));
+    while (started.discardRequests.length === 0) await new Promise<void>((resolve) => originalSetTimeout(resolve, 0));
     await second.push({ type: "raw", rawValue: { type: "response.completed", response: { output: [] } } });
     await second.finish();
     while (started.runNoticeUpdates.length === 0) await new Promise<void>((resolve) => originalSetTimeout(resolve, 0));
@@ -2340,7 +2239,7 @@ test("runModelStep: OpenAI 原生流 ID 保留 reasoning、text、function item 
   assert.equal((((parts[2]?.providerReplay as Record<string, unknown>).item) as Record<string, unknown>).itemId, "fc-1");
 });
 
-test("runModelStep: OpenAI EOF 无 response.completed 时已有输出被隔离替换", async () => {
+test("runModelStep: OpenAI EOF 无 response.completed 时已有输出被撤下", async () => {
   const originalSetTimeout = globalThis.setTimeout;
   (globalThis as unknown as { setTimeout: typeof setTimeout }).setTimeout = ((handler: (...args: unknown[]) => void, _ms?: number, ...args: unknown[]) => originalSetTimeout(handler, 0, ...args)) as typeof setTimeout;
   try {
@@ -2351,11 +2250,11 @@ test("runModelStep: OpenAI EOF 无 response.completed 时已有输出被隔离�
     await incomplete.push({ type: "text-delta", text: "partial text" });
     await incomplete.push({ type: "tool-call", toolName: "read", toolCallId: "call-partial", input: { filePath: "README.md" } });
     void incomplete.finish({ terminal: false });
-    while (started.replacements.length === 0) await new Promise((resolve) => originalSetTimeout(resolve, 0));
+    while (started.discardRequests.length === 0) await new Promise((resolve) => originalSetTimeout(resolve, 0));
     void completed.push({ type: "text-delta", text: "ok" });
     void completed.finish();
     await started.promise;
-    assert.equal(started.replacements.length, 1);
+    assert.equal(started.discardRequests.length, 1);
     assert.equal(started.flushes.some((flush) => flush.parts.some((part) => part.type === "reasoning" && part.providerReplay != null)), true);
     assert.equal(started.completions.length, 1);
   } finally {
@@ -2372,11 +2271,11 @@ test("runModelStep: OpenAI response.incomplete 不会 completed", async () => {
     const started = startRunModelStep({ streams: [incomplete, completed] });
     void incomplete.push({ type: "text-delta", text: "partial" });
     void incomplete.finish({ terminal: "incomplete" });
-    while (started.replacements.length === 0) await new Promise((resolve) => originalSetTimeout(resolve, 0));
+    while (started.discardRequests.length === 0) await new Promise((resolve) => originalSetTimeout(resolve, 0));
     void completed.push({ type: "text-delta", text: "ok" });
     void completed.finish();
     await started.promise;
-    assert.equal(started.replacements.length, 1);
+    assert.equal(started.discardRequests.length, 1);
     assert.equal(started.completions.length, 1);
   } finally {
     globalThis.setTimeout = originalSetTimeout;
@@ -2420,11 +2319,11 @@ test("runModelStep: OpenAI response.failed 与 unknown finish reason 均隔离�
       const completed = createControlledStream();
       const started = startRunModelStep({ streams: [failed, completed] });
       await failureCase.emit(failed);
-      while (started.replacements.length === 0) await new Promise((resolve) => originalSetTimeout(resolve, 0));
+      while (started.discardRequests.length === 0) await new Promise((resolve) => originalSetTimeout(resolve, 0));
       void completed.push({ type: "text-delta", text: `recovered after ${failureCase.name}` });
       void completed.finish();
       await started.promise;
-      assert.equal(started.replacements.length, 1, failureCase.name);
+      assert.equal(started.discardRequests.length, 1, failureCase.name);
       assert.equal(started.completions.length, 1, failureCase.name);
     }
   } finally {
@@ -2450,11 +2349,11 @@ test("runModelStep: OpenAI terminal failure is sticky across conflicting termina
         await conflicted.push({ type: "raw", rawValue: { type: `response.${terminal}`, response: { output: [] } } });
       }
       void conflicted.finish({ terminal: false });
-      while (started.replacements.length === 0) await new Promise((resolve) => originalSetTimeout(resolve, 0));
+      while (started.discardRequests.length === 0) await new Promise((resolve) => originalSetTimeout(resolve, 0));
       await recovered.push({ type: "text-delta", text: "recovered" });
       void recovered.finish();
       await started.promise;
-      assert.equal(started.replacements.length, 1, item.name);
+      assert.equal(started.discardRequests.length, 1, item.name);
       assert.equal(started.completions.length, 1, item.name);
     }
   } finally {
@@ -2470,7 +2369,7 @@ test("runModelStep: repeated response.completed terminal is idempotent", async (
   await stream.push({ type: "raw", rawValue: { type: "response.completed", response: { output: [] } } });
   await stream.finish({ terminal: false });
   await started.promise;
-  assert.equal(started.replacements.length, 0);
+  assert.equal(started.discardRequests.length, 0);
   assert.equal(started.completions.length, 1);
 });
 
@@ -2503,7 +2402,7 @@ test("processRun: actual tool response usage triggers compaction only after tool
     onAssistantComplete: (_input, terminal) => { events.push(terminal ? "final-response" : "tool-response"); },
   });
   (harness.runner as any).executePendingTools = async () => { events.push("tools"); return { paused: false }; };
-  (harness.runner as any).executeCompaction = async () => { events.push("compact"); return { kind: "skipped", reason: "not_needed" }; };
+  (harness.runner as any).startBackgroundCompaction = async () => { events.push("compact"); return false; };
   const processing = (harness.runner as any).processRun(baseRun(), new AbortController().signal);
   await toolStream.push({ type: "tool-call", toolName: "read", toolCallId: "tool-call", input: { filePath: "README.md" } });
   await toolStream.finish({ usage: { inputTokens: 79_000, outputTokens: 1_000 } });

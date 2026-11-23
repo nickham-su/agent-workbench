@@ -94,29 +94,15 @@ export type EstimatorEstimate = {
   estimatedTokens: number;
 };
 
-export type CompactionMode = "proactive" | "manual";
 export type CompactionProfileFingerprint = string;
-
-export type CompactionModePolicy = {
-  mode: CompactionMode;
-  casReplanAllowance: number;
-  casReplanScope: "attempt" | "run";
-};
-
-export const COMPACTION_MODE_POLICIES: Readonly<Record<CompactionMode, CompactionModePolicy>> = {
-  proactive: { mode: "proactive", casReplanAllowance: 0, casReplanScope: "attempt" },
-  manual: { mode: "manual", casReplanAllowance: 1, casReplanScope: "run" },
-};
 
 export type FrozenCompactionPlan = {
   version: 1;
   planId: string;
-  mode: CompactionMode;
   estimatorVersion: "estimator-v1";
   primaryMaterializerVersion: typeof PRIMARY_MATERIALIZER_VERSION;
   summaryInputMaterializerVersion: typeof SUMMARY_INPUT_MATERIALIZER_VERSION;
   profileFingerprint: CompactionProfileFingerprint;
-  modePolicy: CompactionModePolicy;
   expectedHeadMessageId: string | null;
   expectedRevision: number;
   resolvedSourceBlockIds: string[];
@@ -160,11 +146,9 @@ export type CompactionPlanResult =
   | { kind: "blocked"; reason: "pending_tool_execution"; pendingBoundary: NonNullable<CompactionSource["pendingBoundary"]> }
   | { kind: "retained_tail_unavailable"; reason: "budget" | "invalid_start" | "full_mode_requires_execution" };
 
-export type CompactionCasState = { remaining: number };
-
 export type CompactionExecutionResult =
   | { kind: "committed"; summaryMessageId: string; plan: FrozenCompactionPlan }
-  | { kind: "skipped"; reason: "no_prefix" | "no_progress" | "oversized_tail" | "cas_conflict" | "profile_changed" }
+  | { kind: "skipped"; reason: "no_prefix" | "no_progress" | "oversized_tail" | "cas_conflict" }
   | { kind: "blocked"; reason: "pending_tool_execution" }
   | { kind: "unavailable"; reason: "transient" | "deadline" | "commit_response_loss" }
   | { kind: "failed"; reason: "provider" | "control" | "data_invariant" | "cancelled" | "commit_outcome_uncertain" };

@@ -245,29 +245,6 @@ test("convergence 第三次成功时复用 terminal deadline 的累计剩余预�
   assert.deepEqual(convergenceBudgets, [10_000, 9_900, 9_800]);
 });
 
-test("proactive compaction commit outcome 无法确认时不会继续旧 context 的模型调用", async () => {
-  const terminalCodes: string[] = [];
-  const apiClient = {
-    async markRunWorkInProgress() { return { result: "updated" }; },
-    async getExecutionProfile() { return baseProfile(); },
-    async updateRunNotice() { return { result: "updated" }; },
-    async getPromptContext() { return { ...baseContext(), lastResponseTotalTokens: 1 }; },
-    async persistRunTerminalIntent(input: { code: string }) { terminalCodes.push(input.code); return { result: "updated" }; },
-    async convergeRunTerminal() { return { kind: "transitioned", finalStatus: "failed" }; },
-  };
-  const runner = new AgentRunner(apiClient as any, {} as any, { info() {}, warn() {}, error() {} }, 1);
-  (runner as any).shouldAutoCompact = () => true;
-  (runner as any).executeCompaction = async () => ({ kind: "failed", reason: "commit_outcome_uncertain" });
-  (runner as any).runModelStep = async () => {
-    assert.fail("未确认的 commit outcome 不得继续旧 context 的 runModelStep");
-  };
-
-  primeCompactionToolResponse(runner);
-  await processRunForTest(runner, makeRun("sess_uncertain", "run_uncertain"), new AbortController().signal);
-
-  assert.deepEqual(terminalCodes, [], "an unconfirmed write may still persist a completed artifact");
-});
-
 test("manual committed intent wins over a cancellation arriving with the commit response", async () => {
   const caller = new AbortController();
   const intents: string[] = [];
@@ -279,7 +256,7 @@ test("manual committed intent wins over a cancellation arriving with the commit 
     async convergeRunTerminal() { convergences.push("completed"); return { kind: "transitioned", finalStatus: "completed" }; },
   };
   const runner = new AgentRunner(apiClient as any, {} as any, { info() {}, warn() {}, error() {} }, 1);
-  (runner as any).executeCompaction = async () => {
+  (runner as any).runManualCompaction = async () => {
     caller.abort();
     return { kind: "committed", summaryMessageId: "summary", plan: {} };
   };
@@ -299,181 +276,10 @@ test("cancelled caller with uncertain manual commit does not select a conflictin
     async convergeRunTerminal() { convergences += 1; return { kind: "transitioned", finalStatus: "cancelled" }; },
   };
   const runner = new AgentRunner(apiClient as any, {} as any, { info() {}, warn() {}, error() {} }, 1);
-  (runner as any).executeCompaction = async () => { caller.abort(); return { kind: "failed", reason: "commit_outcome_uncertain" }; };
+  (runner as any).runManualCompaction = async () => { caller.abort(); return { kind: "failed", reason: "commit_outcome_uncertain" }; };
   await processRunForTest(runner, { ...makeRun("sess_manual", "run_manual"), runKind: "manual_compaction" }, caller.signal);
   assert.deepEqual(intents, []);
   assert.equal(convergences, 0);
-});
-
-test("ignored proactive commit stops the old Run without entering another model step", async () => {
-  const intents: string[] = [];
-  const apiClient = {
-    async markRunWorkInProgress() { return { result: "updated" }; },
-    async getExecutionProfile() { return baseProfile(); },
-    async getPromptContext() { return { ...baseContext(), lastResponseTotalTokens: 1 }; },
-    async persistRunTerminalIntent(input: { status: string }) { intents.push(input.status); return { result: "updated" }; },
-  };
-  const runner = new AgentRunner(apiClient as any, {} as any, { info() {}, warn() {}, error() {} }, 1);
-  (runner as any).shouldAutoCompact = () => true;
-  (runner as any).executeCompaction = async () => ({ kind: "failed", reason: "commit_outcome_uncertain" });
-  (runner as any).runModelStep = async () => assert.fail("ignored commit must not issue a model request");
-  primeCompactionToolResponse(runner);
-  await processRunForTest(runner, makeRun("sess_ignore", "run_ignore"), new AbortController().signal);
-  assert.deepEqual(intents, []);
-});
-
-test("proactive CAS skip refreshes prompt and execution profile without auto-compacting again", async () => {
-  let contextReads = 0;
-  let profileReads = 0;
-  let compactions = 0;
-  const apiClient = {
-    async markRunWorkInProgress() { return { result: "updated" }; },
-    async getExecutionProfile() { profileReads += 1; return baseProfile(); },
-    async getPromptContext() {
-      contextReads += 1;
-      return { ...baseContext(), headMessageId: contextReads === 1 ? "old" : "new", sessionRevision: contextReads, lastResponseTotalTokens: 1 };
-    },
-    async persistRunTerminalIntent() { return { result: "updated" }; },
-    async convergeRunTerminal() { return { kind: "transitioned", finalStatus: "completed" }; },
-  };
-  const runner = new AgentRunner(apiClient as any, {} as any, { info() {}, warn() {}, error() {} }, 1);
-  (runner as any).shouldAutoCompact = () => true;
-  (runner as any).executeCompaction = async () => { compactions += 1; return { kind: "skipped", reason: "profile_changed" }; };
-  (runner as any).runModelStep = async ({ context }: { context: ReturnType<typeof baseContext> }) => {
-    assert.equal(context.headMessageId, "new");
-    assert.equal(context.sessionRevision, 3);
-    return { aborted: false, toolCallCount: 0, hasVisibleText: true };
-  };
-  primeCompactionToolResponse(runner);
-  await processRunForTest(runner, makeRun("sess_cas", "run_cas"), new AbortController().signal);
-  assert.equal(contextReads, 3);
-  assert.equal(profileReads, 2);
-  assert.equal(compactions, 1);
-});
-
-test("fresh pending tools after a proactive skip are processed before the next model request", async () => {
-  let reads = 0;
-  let pendingCalls = 0;
-  const apiClient = {
-    async markRunWorkInProgress() { return { result: "updated" }; },
-    async getExecutionProfile() { return baseProfile(); },
-    async getPromptContext() {
-      reads += 1;
-      return { ...baseContext(), lastResponseTotalTokens: 1, pendingTools: reads <= 2 ? [] : [{ id: "pending" }] };
-    },
-  };
-  const runner = new AgentRunner(apiClient as any, {} as any, { info() {}, warn() {}, error() {} }, 1);
-  (runner as any).shouldAutoCompact = () => true;
-  (runner as any).executeCompaction = async () => ({ kind: "skipped", reason: "cas_conflict" });
-  (runner as any).executePendingTools = async ({ context }: { context: ReturnType<typeof baseContext> }) => {
-    assert.equal(context.pendingTools.length, 1);
-    pendingCalls += 1;
-    return { paused: true };
-  };
-  (runner as any).runModelStep = async () => assert.fail("pending tools must run first");
-  primeCompactionToolResponse(runner);
-  await processRunForTest(runner, makeRun("sess_tools", "run_tools"), new AbortController().signal);
-  assert.equal(reads, 3);
-  assert.equal(pendingCalls, 1);
-});
-
-test("proactive skip followed by successfully executed pending tools does not compact again before the model", async () => {
-  let reads = 0;
-  let pending = true;
-  let compactions = 0;
-  let pendingCalls = 0;
-  let modelCalls = 0;
-  const intents: string[] = [];
-  const apiClient = {
-    async markRunWorkInProgress() { return { result: "updated" }; },
-    async getExecutionProfile() { return baseProfile(); },
-    async getPromptContext() {
-      reads += 1;
-      return { ...baseContext(), lastResponseTotalTokens: 1, pendingTools: reads > 2 && pending ? [{ id: "pending" }] : [] };
-    },
-    async persistRunTerminalIntent(input: { status: string }) { intents.push(input.status); },
-    async convergeRunTerminal() { return { kind: "transitioned", finalStatus: "completed" }; },
-  };
-  const runner = new AgentRunner(apiClient as any, {} as any, { info() {}, warn() {}, error() {} }, 1);
-  (runner as any).shouldAutoCompact = () => true;
-  (runner as any).executeCompaction = async () => {
-    compactions += 1;
-    return { kind: "skipped", reason: "cas_conflict" };
-  };
-  (runner as any).executePendingTools = async ({ context }: { context: ReturnType<typeof baseContext> }) => {
-    assert.equal(context.pendingTools.length, 1);
-    pendingCalls += 1;
-    pending = false;
-    return { paused: false };
-  };
-  (runner as any).runModelStep = async ({ context, step }: { context: ReturnType<typeof baseContext>; step: number }) => {
-    assert.equal(context.pendingTools.length, 0);
-    assert.equal(step, 2);
-    modelCalls += 1;
-    return { aborted: false, toolCallCount: 0, hasVisibleText: true };
-  };
-
-  primeCompactionToolResponse(runner);
-  await processRunForTest(runner, makeRun("sess_tools", "run_tools"), new AbortController().signal);
-  assert.equal(reads, 4);
-  assert.equal(pendingCalls, 1);
-  assert.equal(compactions, 1);
-  assert.equal(modelCalls, 1);
-  assert.deepEqual(intents, ["completed"]);
-});
-
-test("proactive 非摘要控制面暂不可用可跳过并继续主模型", async () => {
-  for (const compacted of [
-    { kind: "unavailable", reason: "transient" },
-  ] as const) {
-    let modelCalls = 0;
-    const terminalCodes: string[] = [];
-    const apiClient = {
-      async markRunWorkInProgress() { return { result: "updated" }; },
-      async getExecutionProfile() { return baseProfile(); },
-      async updateRunNotice() { return { result: "updated" }; },
-      async getPromptContext() { return { ...baseContext(), lastResponseTotalTokens: 1 }; },
-      async persistRunTerminalIntent(input: { code: string }) { terminalCodes.push(input.code); return { result: "updated" }; },
-      async convergeRunTerminal() { return { kind: "transitioned", finalStatus: "completed" }; },
-    };
-    const runner = new AgentRunner(apiClient as any, {} as any, { info() {}, warn() {}, error() {} }, 1);
-    (runner as any).shouldAutoCompact = () => true;
-    (runner as any).executeCompaction = async () => compacted;
-    (runner as any).runModelStep = async () => {
-      modelCalls += 1;
-      return { aborted: false as const, toolCallCount: 0, assistantMessageId: "assistant", hasVisibleText: true };
-    };
-
-    primeCompactionToolResponse(runner);
-    await processRunForTest(runner, makeRun("sess_proactive", `run_${compacted.reason}`), new AbortController().signal);
-    assert.equal(modelCalls, 1);
-    assert.deepEqual(terminalCodes, ["run_completed"]);
-  }
-});
-
-test("proactive 摘要重试耗尽和整体 deadline 均使普通 Run 失败", async () => {
-  for (const compacted of [
-    { kind: "failed", reason: "provider" },
-    { kind: "unavailable", reason: "deadline" },
-  ] as const) {
-    const terminalCodes: string[] = [];
-    const apiClient = {
-      async markRunWorkInProgress() { return { result: "updated" }; },
-      async getExecutionProfile() { return baseProfile(); },
-      async updateRunNotice() { return { result: "updated" }; },
-      async getPromptContext() { return { ...baseContext(), lastResponseTotalTokens: 1 }; },
-      async persistRunTerminalIntent(input: { code: string }) { terminalCodes.push(input.code); return { result: "updated" }; },
-      async convergeRunTerminal() { return { kind: "transitioned", finalStatus: "failed" }; },
-    };
-    const runner = new AgentRunner(apiClient as any, {} as any, { info() {}, warn() {}, error() {} }, 1);
-    (runner as any).shouldAutoCompact = () => true;
-    (runner as any).executeCompaction = async () => compacted;
-    (runner as any).runModelStep = async () => assert.fail("摘要失败不得继续使用旧上下文请求主模型");
-
-    primeCompactionToolResponse(runner);
-    await processRunForTest(runner, makeRun("sess_failed", `run_${compacted.reason}`), new AbortController().signal);
-    assert.deepEqual(terminalCodes, ["run_failed"]);
-  }
 });
 
 test("manual unavailable/deadline 与 oversized tail 使用稳定 compaction 终态码", async () => {
@@ -491,7 +297,7 @@ test("manual unavailable/deadline 与 oversized tail 使用稳定 compaction 终
       async convergeRunTerminal() { return { kind: "transitioned", finalStatus: "failed" }; },
     };
     const runner = new AgentRunner(apiClient as any, {} as any, { info() {}, warn() {}, error() {} }, 1);
-    (runner as any).executeCompaction = async () => compacted;
+    (runner as any).runManualCompaction = async () => compacted;
     (runner as any).runModelStep = async () => assert.fail("manual compaction 不得进入主模型");
 
     await processRunForTest(runner, { ...makeRun("sess_manual", `run_${expectedCode}`), runKind: "manual_compaction" }, new AbortController().signal);
@@ -511,7 +317,7 @@ test("manual 将 M6 CAS replan 后的 pre-send deadline 映射为 compaction_pro
   const runner = new AgentRunner(apiClient as any, {} as any, { info() {}, warn() {}, error() {} }, 1);
   // Executor M6 regression test covers the preceding CAS/replan details; Runner
   // owns only the terminal tuple translation of its resulting deadline outcome.
-  (runner as any).executeCompaction = async () => ({ kind: "unavailable", reason: "deadline" });
+  (runner as any).runManualCompaction = async () => ({ kind: "unavailable", reason: "deadline" });
   (runner as any).runModelStep = async () => assert.fail("manual compaction 不得进入主模型");
 
   await processRunForTest(runner, { ...makeRun("sess_m6", "run_m6"), runKind: "manual_compaction" }, new AbortController().signal);
@@ -767,12 +573,3 @@ test("read probe 期间 signal abort 时不会把根路径错误写成 failed", 
   assert.deepEqual(statuses, ["running"]);
 });
 // Proactive compaction is now requested by a fresh tool-calling response, not stored session usage.
-function primeCompactionToolResponse(runner: AgentRunner) {
-  const access = runner as any;
-  const nextModelStep = access.runModelStep;
-  let first = true;
-  access.runModelStep = async (...args: unknown[]) => {
-    if (first) { first = false; return { aborted: false, toolCallCount: 1, responseTotalTokens: 80_000 }; }
-    return nextModelStep(...args);
-  };
-}

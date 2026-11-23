@@ -4,6 +4,7 @@ import { Value } from "@sinclair/typebox/value";
 import {
   AgentApiCompactionSourceRequestSchema,
   AgentApiCompactionSourceResponseSchema,
+  AgentApiReadCompactionSourceResponseSchema,
 } from "../src/internal-contracts/agent-api-read.js";
 
 test("Compaction source RPC only accepts its fixed request and strict provider-neutral response", () => {
@@ -11,6 +12,12 @@ test("Compaction source RPC only accepts its fixed request and strict provider-n
   assert.equal(Value.Check(AgentApiCompactionSourceRequestSchema, request), true);
   assert.equal(Value.Check(AgentApiCompactionSourceRequestSchema, { ...request, triggerMessageId: "client-controlled" }), false);
   assert.equal(Value.Check(AgentApiCompactionSourceRequestSchema, { workspaceId: "workspace", sessionId: "session" }), false);
+
+  const expected = { headMessageId: "head", sessionRevision: 3 };
+  assert.equal(Value.Check(AgentApiCompactionSourceRequestSchema, { ...request, expected }), true);
+  assert.equal(Value.Check(AgentApiCompactionSourceRequestSchema, { ...request, expected: { sessionRevision: 3 } }), false);
+  assert.equal(Value.Check(AgentApiReadCompactionSourceResponseSchema, { outcome: "stale" }), true);
+  assert.equal(Value.Check(AgentApiReadCompactionSourceResponseSchema, { outcome: "not_closed" }), true);
 
   const response = {
     ...request,
@@ -23,6 +30,7 @@ test("Compaction source RPC only accepts its fixed request and strict provider-n
     headMessageId: "head",
     contextRootMessageId: null,
     sessionRevision: 3,
+    historyEpoch: 1,
     uiLocale: null,
     oneShotSystem: "",
     pendingBoundary: null,
@@ -35,6 +43,7 @@ test("Compaction source RPC only accepts its fixed request and strict provider-n
   }
   assert.equal(Value.Check(AgentApiCompactionSourceResponseSchema, { ...response, uiLocale: "fr-FR" }), false);
   assert.equal(Value.Check(AgentApiCompactionSourceResponseSchema, { ...response, sessionRevision: -1 }), false);
+  assert.equal(Value.Check(AgentApiCompactionSourceResponseSchema, { ...response, historyEpoch: -1 }), false);
   assert.equal(Value.Check(AgentApiCompactionSourceResponseSchema, {
     ...response,
     pendingBoundary: { reason: "pending_tool_execution", assistantMessageId: "assistant", toolExecutionIds: ["execution"] },

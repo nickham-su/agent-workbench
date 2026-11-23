@@ -120,7 +120,7 @@ test("structured results separate parent exit, stop confirmation and cleanup out
 });
 
 test("prompt context requires the fresh registered-name field, including empty and >100 lists", () => {
-  const prompt = { headMessageId: null, sessionRevision: 0, system: "", messages: [], tools: [], pendingTools: [], lastResponseTotalTokens: null, uiLocale: null, externalSkills: [] };
+  const prompt = { headMessageId: null, sessionRevision: 0, historyEpoch: 0, system: "", messages: [], tools: [], pendingTools: [], lastResponseTotalTokens: null, uiLocale: null, externalSkills: [] };
   assert.equal(Value.Check(AgentApiPromptContextResponseSchema, prompt), false);
   for (const workspaceRepoNames of [[], Array.from({ length: 101 }, (_, i) => `repo-${i}`)]) {
     assert.equal(Value.Check(AgentApiPromptContextResponseSchema, { ...prompt, workspaceRepoNames }), true);

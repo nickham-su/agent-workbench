@@ -14,7 +14,7 @@ type Deps = NonNullable<ConstructorParameters<typeof AgentRunner>[4]>;
 const logger = { info() {}, warn() {}, error() {} };
 const run = { workspaceId: "w", sessionId: "s", runId: "run", workspacePath: process.cwd(), workspaceRepoDirNames: [], inputText: "initial" };
 function context(): PromptContext {
-  return { headMessageId: "user", sessionRevision: 1, system: "trusted system", messages: [{ role: "user", content: "initial" }],
+  return { headMessageId: "user", sessionRevision: 1, historyEpoch: 0, system: "trusted system", messages: [{ role: "user", content: "initial" }],
     tools: [], pendingTools: [], lastResponseTotalTokens: null, uiLocale: null, externalSkills: [], workspaceRepoNames: [], providerReplay: [],
     interactiveInput: { version: AGENT_QUEUE_INPUT_POLICY_VERSION, interactive: true, inputReceiptIds: ["receipt"],
       inputs: [{ receiptId: "receipt", messageId: "user", currentRunInput: true, attachments: [] }] } };
@@ -24,11 +24,13 @@ function profile(npm = "@ai-sdk/anthropic"): ExecutionProfile {
     agent: { tools: [], pluginTools: [], mcpServers: [] }, runtime: { modelIdleTimeoutMs: 0, modelTotalTimeoutMs: 0,
       modelRequestMaxRetries: 1, modelRequestRetryBackoffMaxMs: 1 } } as unknown as ExecutionProfile;
 }
-function fixture(input: { ctx?: PromptContext; failures?: number; providerError?: Error; responseKind?: "text" | "reasoning" | "replay-only" | "empty"; attachmentStorage?: Deps["attachmentStorage"] } = {}) {
+function fixture(input: { ctx?: PromptContext; failures?: number; providerError?: Error; responseKind?: "text" | "reasoning" | "replay-only" | "empty"; attachmentStorage?: Deps["attachmentStorage"]; modelRetrySleep?: Deps["modelRetrySleep"] } = {}) {
   const ctx = input.ctx ?? context();
   const requests: Array<Record<string, unknown>> = [], creates: Array<Record<string, unknown>> = [], replacements: Array<Record<string, unknown>> = [], resumes: Array<Record<string, unknown>> = [];
   let discoveries = 0, prepares = 0, completions = 0, injections = 0;
   const backend = {
+    async getPromptContext() { return { ...ctx, sessionRevision: ctx.sessionRevision + 2 }; },
+    async discardStreamingAssistant() { return { result: "updated" }; },
     async prepareInteractiveInput() { prepares++; return { decision: "prepare", context: ctx, candidates: [], preparationSnapshotHash: "a".repeat(64), estimatorVersion: "queue-input-estimator-v1" }; },
     async injectInteractiveInput() { injections++; throw new Error("unexpected injection"); },
     async createStreamingAssistant(value: Record<string, unknown>) { creates.push(value); return { result: "created" }; },
@@ -39,7 +41,7 @@ function fixture(input: { ctx?: PromptContext; failures?: number; providerError?
     async updateRunNotice() { return { result: "updated" }; },
   };
   const runner = new AgentRunner(backend as unknown as ConstructorParameters<typeof AgentRunner>[0], {} as ConstructorParameters<typeof AgentRunner>[1], logger, 1, {
-    preparationRandom: () => 0, modelRetrySleep: async () => true, controlWriteSleep: async () => true,
+    preparationRandom: () => 0, modelRetrySleep: input.modelRetrySleep ?? (async () => true), controlWriteSleep: async () => true,
     ...(input.attachmentStorage ? { attachmentStorage: input.attachmentStorage } : {}),
     streamText: ((request: Record<string, unknown>) => {
       requests.push(request);
@@ -67,7 +69,6 @@ function fixture(input: { ctx?: PromptContext; failures?: number; providerError?
     toolRegistry: { listTools: () => Promise<ResolvedToolDefinition[]> };
     prepareInteractiveModelStep: (input: Record<string, unknown>) => Promise<{ binding: AgentInteractiveInputBinding; materialized: unknown[]; context: PromptContext }>;
     runModelStep: (input: Record<string, unknown>) => Promise<{ interactiveContinue?: boolean; terminalIntentPersisted?: boolean }>;
-    executeCompaction: () => Promise<unknown>;
   };
   access.toolRegistry.listTools = async () => { discoveries++; return [{ name: "read", source: "builtin", description: `frozen-${discoveries}`, inputSchema: { type: "object", properties: {} } }]; };
   const prepare = (activeProfile = profile()) => access.prepareInteractiveModelStep({ profile: activeProfile, run, context: ctx, signal: new AbortController().signal, recovering: true });
@@ -85,17 +86,67 @@ function imageContext(bytes: Uint8Array): PromptContext {
   return ctx;
 }
 
-test("interactive ordinary retry inherits the binding and uses the same frozen tools and verified image buffer", async () => {
+test("interactive retry rebinds the used receipts with fresh tools and verified image data", async () => {
   const bytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
   let reads = 0;
   const f = fixture({ ctx: imageContext(bytes), failures: 1, attachmentStorage: { async read() { reads++; return { bytes, mediaType: "image/png" }; } } });
   await f.invoke();
-  assert.equal(f.prepares, 1); assert.equal(f.discoveries, 1); assert.equal(reads, 1);
-  assert.equal(f.requests.length, 2); assert.equal(f.requests[0]!.messages, f.requests[1]!.messages);
-  assert.equal(f.requests[0]!.tools, f.requests[1]!.tools); assert.equal(f.requests[1]!.maxOutputTokens, 4096);
-  const binding = f.creates[0]!.inputBinding;
-  assert.deepEqual(f.replacements[0]!.inputBinding, { ...(binding as object), mode: "retry_same_input" });
-  assert.equal(f.completions, 1);
+  assert.equal(f.prepares, 1); assert.equal(f.injections, 0); assert.equal(f.discoveries, 2); assert.equal(reads, 2);
+  assert.equal(f.requests.length, 2); assert.notEqual(f.requests[0]!.messages, f.requests[1]!.messages);
+  assert.notEqual(f.requests[0]!.tools, f.requests[1]!.tools); assert.equal(f.requests[1]!.maxOutputTokens, 4096);
+  const initial = f.creates[0]!.inputBinding as AgentInteractiveInputBinding;
+  const retry = f.creates[1]!.inputBinding as AgentInteractiveInputBinding;
+  assert.deepEqual(retry.inputReceiptIds, initial.inputReceiptIds);
+  assert.equal(retry.inputRevision, initial.inputRevision + 2);
+  assert.notEqual(retry.snapshotHash, initial.snapshotHash);
+  assert.equal(f.replacements.length, 0); assert.equal(f.completions, 1);
+});
+
+test("interactive retry sends the first injected input and leaves arrivals during backoff queued", { timeout: 5000 }, async () => {
+  let pauseStarted!: () => void, continueRetry!: () => void;
+  const atBackoff = new Promise<void>(resolve => { pauseStarted = resolve; });
+  const allowRetry = new Promise<void>(resolve => { continueRetry = resolve; });
+  const f = fixture({ failures: 1, modelRetrySleep: async () => { pauseStarted(); await allowRetry; return true; } });
+  const pending = new Map([["early-receipt", "fixture first injection"]]);
+  const injected: string[] = [];
+  const prepare = f.backend.prepareInteractiveInput;
+  f.backend.prepareInteractiveInput = async () => ({ ...await prepare(), context: structuredClone(f.ctx),
+    candidates: Array.from(pending, ([id, text]) => ({ receipt: { id }, text, attachments: [] })) as never });
+  Object.assign(f.backend, {
+    async injectInteractiveInput(input: { receiptIds: string[] }) {
+      for (const receiptId of input.receiptIds) {
+        const text = pending.get(receiptId);
+        assert.ok(text);
+        pending.delete(receiptId);
+        injected.push(receiptId);
+        const messageId = `message-queued-${receiptId}`;
+        f.ctx.messages.push({ role: "user", content: text });
+        f.ctx.headMessageId = messageId;
+        f.ctx.sessionRevision++;
+        f.ctx.interactiveInput!.inputReceiptIds.push(receiptId);
+        f.ctx.interactiveInput!.inputs.push({ receiptId, messageId, currentRunInput: true, attachments: [] });
+      }
+      return { headMessageId: f.ctx.headMessageId, revision: f.ctx.sessionRevision };
+    },
+  });
+  const run = f.invoke();
+  await atBackoff;
+  try {
+    assert.equal(f.requests.length, 1);
+    assert.deepEqual(injected, ["early-receipt"]);
+    assert.match(JSON.stringify(f.requests[0]!.messages), /fixture first injection/);
+    pending.set("late-receipt", "fixture late arrival");
+  } finally {
+    continueRetry();
+  }
+  await run;
+  assert.equal(f.requests.length, 2);
+  assert.match(JSON.stringify(f.requests[1]!.messages), /fixture first injection/);
+  assert.doesNotMatch(JSON.stringify(f.requests[1]!.messages), /fixture late arrival|partial/);
+  assert.deepEqual(injected, ["early-receipt"]);
+  assert.deepEqual([...pending.keys()], ["late-receipt"]);
+  const retryBinding = f.creates[1]!.inputBinding as AgentInteractiveInputBinding;
+  assert.deepEqual(retryBinding.inputReceiptIds, ["receipt", "early-receipt"]);
 });
 
 for (const changed of [false, true]) test(`interactive recovery ${changed ? "replaces a changed projection" : "claims the same snapshot and retains the original revision"}`, async () => {
@@ -130,11 +181,11 @@ for (const npm of ["@ai-sdk/moonshotai", "@ai-sdk/deepseek"]) test(`interactive 
   assert.equal((f.replacements[0]!.inputBinding as AgentInteractiveInputBinding).inputRevision, 10);
 });
 
-test("interactive provider context limit is finite and never confirms input or retries the model", async () => {
+test("interactive Provider context limit uses the ordinary bounded retry budget", async () => {
   const error = Object.assign(new Error("context limit"), { code: "context_length_exceeded" });
   const f = fixture({ providerError: error });
-  await assert.rejects(f.invoke(), (error: unknown) => error instanceof QueueInputBudgetError && error.reason === "provider_context_too_large");
-  assert.equal(f.requests.length, 1); assert.equal(f.replacements.length, 0); assert.equal(f.completions, 0);
+  await assert.rejects(f.invoke(), (failure: unknown) => failure === error);
+  assert.equal(f.requests.length, 2); assert.equal(f.prepares, 1); assert.equal(f.injections, 0); assert.equal(f.completions, 0);
 });
 
 test("interactive recovery rejects changed image bytes even with the same trusted attachment identity", async () => {
@@ -164,7 +215,7 @@ test("interactive oversized FIFO input is injected in order without estimate-bas
     },
     async getPromptContext() { return f.ctx; },
   });
-  f.access.executeCompaction = async () => { compactions++; return { kind: "unavailable" }; };
+  Object.assign(f.backend, { async getCompactionSource() { compactions++; return { outcome: "stale" }; } });
   const activeProfile = profile(); activeProfile.model.contextWindowTokens = 10_000;
   await f.invoke(activeProfile);
   assert.equal(compactions, 0); assert.equal(f.discoveries, 1);
@@ -175,7 +226,7 @@ test("interactive oversized FIFO input is injected in order without estimate-bas
 test("interactive oversized existing context proceeds without input_too_large or compaction", async () => {
   const ctx = context(); ctx.messages = [{ role: "user", content: "x".repeat(100_000) }];
   const f = fixture({ ctx }); let compactions = 0;
-  f.access.executeCompaction = async () => { compactions++; return { kind: "unavailable" }; };
+  Object.assign(f.backend, { async getCompactionSource() { compactions++; return { outcome: "stale" }; } });
   const activeProfile = profile(); activeProfile.model.contextWindowTokens = 10_000;
   await f.invoke(activeProfile);
   assert.equal(compactions, 0); assert.equal(f.requests.length, 1);

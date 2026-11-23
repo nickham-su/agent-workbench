@@ -9,10 +9,11 @@ function fixture() {
   db.exec(`create table workspaces(id text primary key);
     create table agent_session(id text primary key, workspace_id text, title text, kind text,
       head_message_id text, context_root_message_id text, revision integer,
-      forked_from_session_id text, forked_from_message_id text, created_at integer, updated_at integer, visibility text);
+      forked_from_session_id text, forked_from_message_id text, created_at integer, updated_at integer, visibility text,
+      history_epoch integer not null default 0 check (history_epoch >= 0));
     insert into workspaces values ('a'), ('b');
-    insert into agent_session values ('primary','a','Title','primary',null,null,0,null,null,1,2,'listed');
-    insert into agent_session values ('subtask','a','Task','subtask',null,null,0,'primary',null,1,2,'listed');`);
+    insert into agent_session values ('primary','a','Title','primary',null,null,0,null,null,1,2,'listed',0);
+    insert into agent_session values ('subtask','a','Task','subtask',null,null,0,'primary',null,1,2,'listed',0);`);
   return { db, query: new SqliteSessionQuery(db) };
 }
 

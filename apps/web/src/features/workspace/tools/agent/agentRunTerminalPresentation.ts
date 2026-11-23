@@ -12,6 +12,8 @@ const TERMINAL_MESSAGE_KEYS: Record<AgentTerminalResultCode, string> = {
   compaction_no_progress: "agent.runTerminal.compaction_no_progress",
   compaction_oversized_tail: "agent.runTerminal.compaction_oversized_tail",
   compaction_media_requires_resend: "agent.runTerminal.compaction_media_requires_resend",
+  compaction_background_in_progress: "agent.runTerminal.compaction_background_in_progress",
+  compaction_background_incompatible: "agent.runTerminal.compaction_background_incompatible",
   compaction_pending_tools: "agent.runTerminal.compaction_pending_tools",
   compaction_failed: "agent.runTerminal.compaction_failed",
   compaction_provider_unavailable: "agent.runTerminal.compaction_provider_unavailable",

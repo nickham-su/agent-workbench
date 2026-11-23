@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { InternalRpcNetworkError } from "../apiClient.js";
+import { InternalRpcHttpError, InternalRpcNetworkError } from "../apiClient.js";
 import { CompactionExecutor, type CompactionExecutorDependencies } from "./executor.js";
 import { testProfile, testSource } from "./test-fixtures.js";
 
@@ -22,6 +22,7 @@ type Seams = Pick<CompactionExecutorDependencies, "commitRetrySleep" | "summaryR
 
 function fixture(seams: Seams = {}, input: {
   commitFailures?: number;
+  commitError?: Error;
   summaryFailures?: number;
   confirm?: (options: CallOptions) => Promise<{ outcome: "committed" | "not_committed" }>;
 } = {}) {
@@ -39,9 +40,9 @@ function fixture(seams: Seams = {}, input: {
         requests.push(request);
         commitOptions.push(options);
         if (requests.length <= (input.commitFailures ?? 1)) {
-          throw new InternalRpcNetworkError({ method: "POST", endpoint: "/complete" });
+          throw input.commitError ?? new InternalRpcNetworkError({ method: "POST", endpoint: "/complete" });
         }
-        return { result: "updated", summaryMessageId: "summary" };
+        return { result: "updated", summaryMessageId: request.messageId };
       },
       async confirmCompactionCommit(_request: unknown, options: CallOptions) {
         confirmations.push(options);
@@ -60,7 +61,7 @@ function fixture(seams: Seams = {}, input: {
     // 隔离验证默认等待/精确重放，避免全局假时钟推进 execute 的 deadline；不导出内部 helper。
     access: executor as unknown as ExecutorTestAccess,
     execute(signal = new AbortController().signal) {
-      return executor.execute({ mode: "manual", profile, workspaceId: "ws", sessionId: "session", runId: "run", abortSignal: signal });
+      return executor.executeManual({ profile, workspaceId: "ws", sessionId: "session", runId: "run", abortSignal: signal });
     },
   };
 }
@@ -74,6 +75,25 @@ function assertConfirmationSignal(options: CallOptions, workSignal: AbortSignal,
   assert.equal(options.abortSignal.aborted, false);
   assert.equal(options.timeoutMs, 1_000);
 }
+
+test("a frozen first commit preserves the typed anchor rejection instead of authorizing a legacy replan", async () => {
+  const error = new InternalRpcHttpError({ method: "POST", endpoint: "/complete", status: 409, apiCode: "retained_anchor_invalid" });
+  const f = fixture({}, { commitError: error });
+  const signal = new AbortController().signal;
+  const request: CommitRequest = {
+    workspaceId: "ws", sessionId: "session", runId: "run", messageId: "message-id", textPartId: "part-id",
+    expectedHeadMessageId: "head", expectedRevision: 1, retainedFromMessageId: "head", summaryText: "summary", createdAt: 1,
+    candidate: {
+      cutoffMessageId: "head", contextRootMessageId: null, historyEpoch: 0,
+      projectionIdentity: { providerId: "provider", adapter: "adapter", modelId: "model", providerModelId: "provider-model" },
+    },
+  };
+  await assert.rejects(f.access.commitExactReplay({
+    request, deadline: null, abortSignal: signal, callerSignal: signal, onAttempt() {},
+  }), actual => actual === error);
+  assert.deepEqual(f.requests, [request]);
+  assert.equal(f.confirmations.length, 0);
+});
 
 test("默认 commit 重放在 1000ms 到达前不发送第二次请求，完成后清理等待", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });

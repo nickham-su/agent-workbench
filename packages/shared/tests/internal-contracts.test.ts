@@ -38,7 +38,7 @@ test("compaction source accepts supported Run locales and legacy null", () => {
     workspaceId: "ws-a", sessionId: "session-a", runId: "run-a", runKind: "manual_compaction",
     triggerMessageId: "message-a", agentId: "agent-a", providerId: "provider-a", modelId: "model-a",
     subtaskDepth: null, headMessageId: "message-a", contextRootMessageId: null,
-    sessionRevision: 0, uiLocale: null, oneShotSystem: "", blocks: [], pendingBoundary: null,
+    sessionRevision: 0, historyEpoch: 0, uiLocale: null, oneShotSystem: "", blocks: [], pendingBoundary: null,
   };
   const schema = AgentApiExport.AgentApiCompactionSourceResponseSchema;
   for (const uiLocale of ["zh-CN", "en-US", null]) {
@@ -201,7 +201,7 @@ test("Run terminal registry only accepts registered run-kind/status/code combina
     },
     manual_compaction: {
       completed: ["compaction_completed", "compaction_not_needed", "compaction_no_progress", "compaction_oversized_tail", "compaction_media_requires_resend"],
-      failed: ["compaction_pending_tools", "compaction_failed", "compaction_provider_unavailable", "compaction_conflict", "run_enqueue_failed", "run_startup_recovery_failed"],
+      failed: ["compaction_pending_tools", "compaction_background_in_progress", "compaction_background_incompatible", "compaction_failed", "compaction_provider_unavailable", "compaction_conflict", "run_enqueue_failed", "run_startup_recovery_failed"],
       cancelled: ["run_cancelled"]
     }
   });
@@ -509,6 +509,7 @@ test("agent-api aggregate export exposes read-side schemas with stable shells an
   const promptResponse = {
     headMessageId: "message-head-a",
     sessionRevision: 1,
+    historyEpoch: 0,
     system: "system",
     messages: [
       {
@@ -747,6 +748,7 @@ test("agent-api read-side schemas reject invalid stable fields without constrain
     Value.Check(AgentApiExport.AgentApiPromptContextResponseSchema, {
       headMessageId: "",
       sessionRevision: 0,
+      historyEpoch: 0,
       system: "system",
       messages: [],
       tools: [],
@@ -773,6 +775,7 @@ test("agent-api prompt schemas permit only role-compatible content parts", () =>
   const responseShell = {
     headMessageId: null,
     sessionRevision: 0,
+    historyEpoch: 0,
     system: "system",
     tools: [],
     pendingTools: [],
@@ -1043,4 +1046,15 @@ test("agent-api stable subtask error codes are finite and exact", () => {
   const actualCodes = new Set(Object.values(AgentSubtaskErrorCode));
   assert.deepEqual(actualCodes, expectedCodes);
   assert.equal(actualCodes.size, expectedCodes.size);
+});
+
+test("compaction commit receipts bind updated to a non-empty ID and every rejection to null", () => {
+  const schema = AgentApiExport.AgentApiCommitCompactionResponseSchema;
+  assert.equal(Value.Check(schema, { result: "updated", summaryMessageId: "summary" }), true);
+  assert.equal(Value.Check(schema, { result: "updated", summaryMessageId: "" }), false);
+  assert.equal(Value.Check(schema, { result: "updated", summaryMessageId: null }), false);
+  for (const result of ["ignored", "coordinates_changed", "invalid_candidate", "unsafe_boundary", "run_fence_lost", "projection_identity_mismatch"]) {
+    assert.equal(Value.Check(schema, { result, summaryMessageId: null }), true, result);
+    assert.equal(Value.Check(schema, { result, summaryMessageId: "summary" }), false, result);
+  }
 });

@@ -4,7 +4,10 @@ import path from "node:path";
 import { test, type TestContext } from "node:test";
 import { createOpenAI } from "@ai-sdk/openai";
 import { streamText } from "ai";
-import { AgentApiEndpoints, viewImagePathPreview } from "@agent-workbench/shared/internal-contracts/agent-api";
+import { primaryProjectionIdentity } from "@agent-workbench/shared";
+import {
+  AgentApiEndpoints, viewImagePathPreview, type AgentApiExecutionProfileResponse, type AgentApiReadCompactionSourceResponse,
+} from "@agent-workbench/shared/internal-contracts/agent-api";
 import { applyPatchUiArtifactPath, writeUiArtifactPath } from "../../../infra/fs/paths.js";
 import { newSortableId } from "../../../utils/ids.js";
 import { createAgentService } from "../agent.composition.js";
@@ -481,14 +484,27 @@ test("真实压缩保留工具图重读；缺失后安全文本降级并继续 S
     toolCallId: (created.parts[0] as { providerToolCallId: string }).providerToolCallId,
     args: { path: relativePath },
   }, parentSessionId: session.id, signal: new AbortController().signal, promptContext: { messages: [], tools: [] } });
-  const head = getMessageSessionHead(fixture.db, { workspaceId: fixture.workspaceId, sessionId: session.id })!;
+  const scope = { workspaceId: fixture.workspaceId, sessionId: session.id, runId: created.runId };
+  const head = getMessageSessionHead(fixture.db, scope)!;
+  const sourceResponse = await injectJson(fixture.app, { method: AgentApiEndpoints.getCompactionSource.method,
+    url: AgentApiEndpoints.getCompactionSource.path, internalToken: fixture.internalToken,
+    payload: { ...scope, expected: { headMessageId: head.headMessageId, sessionRevision: head.revision } } });
+  assert.equal(sourceResponse.statusCode, 200, sourceResponse.body);
+  const source = sourceResponse.json<AgentApiReadCompactionSourceResponse>();
+  assert.ok(!("outcome" in source) && source.headMessageId);
+  const profileResponse = await injectJson(fixture.app, { method: AgentApiEndpoints.getExecutionProfile.method,
+    url: AgentApiEndpoints.getExecutionProfile.path, internalToken: fixture.internalToken, payload: scope });
+  assert.equal(profileResponse.statusCode, 200);
+  const projectionIdentity = primaryProjectionIdentity(profileResponse.json<AgentApiExecutionProfileResponse>());
   const committed = await injectJson(fixture.app, {
     method: AgentApiEndpoints.commitCompactionWithTerminalIntent.method,
     url: AgentApiEndpoints.commitCompactionWithTerminalIntent.path,
     internalToken: fixture.internalToken,
-    payload: { workspaceId: fixture.workspaceId, sessionId: session.id, runId: created.runId,
+    payload: { ...scope,
       messageId: newSortableId("msg"), textPartId: newSortableId("part"),
       expectedHeadMessageId: head.headMessageId, expectedRevision: head.revision,
+      candidate: { cutoffMessageId: source.headMessageId, contextRootMessageId: source.contextRootMessageId,
+        historyEpoch: source.historyEpoch, projectionIdentity },
       retainedFromMessageId: created.triggerMessageId, summaryText: "summary of old prefix", createdAt: Date.now() },
   });
   assert.equal(committed.statusCode, 200, committed.body);

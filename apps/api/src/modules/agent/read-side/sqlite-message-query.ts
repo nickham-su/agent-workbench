@@ -19,6 +19,7 @@ import { AGENT_TIMELINE_TEXT_MAX_LENGTH, AgentMessageSchema, AgentModelRequestEr
 import { Value } from "@sinclair/typebox/value";
 import type { Db } from "../../../infra/db/db.js";
 import { HttpError } from "../../../app/errors.js";
+import { ModelContextResolver } from "./model-context-resolver.js";
 
 const MESSAGE_PART_QUERY_CHUNK_SIZE = 500;
 const MAX_HEAD_REPLACEMENT_EDGES = 256;
@@ -358,33 +359,44 @@ export class SqliteMessageQuery {
 
   /** 当前可见链上最后一个完成 Assistant 的完整文本，仅供窄化渠道读取。 */
   getLastAssistantText(input: { workspaceId: string; sessionId: string }): { found: boolean; text: string } {
-    const session = this.requireSession(input.workspaceId, input.sessionId);
-    const message = [...this.listActiveContextChain(session)].reverse().find((candidate) => candidate.type === "assistant" && candidate.status === "completed");
-    if (!message) return { found: false, text: "" };
-    const text = this.attachParts([message])[0]!.parts
-      .filter((part) => part.type === "text")
-      .map((part) => part.text)
-      .join("");
-    return { found: text.length > 0, text };
+    return this.db.transaction(() => {
+      const message = this.listChannelContext(input).reverse().find((candidate) => candidate.type === "assistant" && candidate.status === "completed");
+      if (!message) return { found: false, text: "" };
+      const text = this.attachParts([message])[0]!.parts
+        .filter((part) => part.type === "text")
+        .map((part) => part.text)
+        .join("");
+      return { found: text.length > 0, text };
+    })();
   }
 
   /** 当前可见链上最新 todolist ToolCall 的权威 ToolExecution 详情。 */
   getLatestTodolistToolExecution(input: { workspaceId: string; sessionId: string }): AgentSessionLatestTodolistExecution | null {
-    const session = this.requireSession(input.workspaceId, input.sessionId);
-    const messages = this.attachParts(this.listActiveContextChain(session)).map(asStrictMessage);
-    const callPart = [...messages].reverse().flatMap((message) => [...message.parts].reverse())
-    .find((part) => part.type === "tool_call" && part.toolName === "todolist");
-    if (!callPart) return null;
-    const row = this.db.prepare(`
-      select execution.result_preview as resultPreview,
-             execution.structured_result_json as structuredResultJson
-      from agent_tool_execution execution where execution.call_part_id = ?
-    `).get(callPart.id) as LatestTodolistExecutionRow | undefined;
-    if (!row) return null;
-    return {
-      resultPreview: row.resultPreview,
-      structuredResult: parseStructuredResult(row.structuredResultJson)
-    };
+    return this.db.transaction(() => {
+      const messageIds = this.listChannelContext(input).map((message) => message.id);
+      // JSON supplies the already-authorized physical order with one SQL variable.
+      const callPart = this.db.prepare(`
+        select part.id
+        from json_each(?) as message
+        join agent_message_part part on part.message_id = message.value
+        where part.type = 'tool_call' and part.tool_name = 'todolist'
+        order by message.key desc, part.position desc
+        limit 1
+      `).get(JSON.stringify(messageIds)) as { id: string } | undefined;
+      if (!callPart) return null;
+      // Look up the selected call afterwards: a newer call without an execution
+      // must not fall back to an older result.
+      const row = this.db.prepare(`
+        select execution.result_preview as resultPreview,
+               execution.structured_result_json as structuredResultJson
+        from agent_tool_execution execution where execution.call_part_id = ?
+      `).get(callPart.id) as LatestTodolistExecutionRow | undefined;
+      if (!row) return null;
+      return {
+        resultPreview: row.resultPreview,
+        structuredResult: parseStructuredResult(row.structuredResultJson)
+      };
+    })();
   }
 
   getSnapshot(input: { workspaceId: string; sessionId: string; sinceRevision?: number }) {
@@ -630,35 +642,9 @@ export class SqliteMessageQuery {
     return row ? Number(row.depth) : null;
   }
 
-  /** 当前模型上下文链；从最近 compaction/context root 开始，供运行时专用。 */
-  private listActiveContextChain(session: AgentSessionMessageState): MessageRow[] {
-    return this.listChain(session, session.contextRootMessageId);
-  }
-
-  private listChain(session: AgentSessionMessageState, stopAtMessageId: string | null): MessageRow[] {
-    if (!session.headMessageId) return [];
-    return this.db.prepare(`
-      with recursive chain(id, workspace_id, previous_message_id, replaces_message_id, retained_from_message_id, depth, type, status,
-                           origin_session_id, origin_run_id, updated_revision, created_at, updated_at) as (
-        select id, workspace_id, previous_message_id, replaces_message_id, retained_from_message_id, depth, type, status,
-               origin_session_id, origin_run_id, updated_revision, created_at, updated_at
-        from agent_message where id = @headMessageId
-        union all
-        select message.id, message.workspace_id, message.previous_message_id, message.replaces_message_id, message.retained_from_message_id,
-                message.depth, message.type, message.status, message.origin_session_id, message.origin_run_id,
-                message.updated_revision, message.created_at, message.updated_at
-        from agent_message message join chain on chain.previous_message_id = message.id
-        where @stopAtMessageId is null or chain.id != @stopAtMessageId
-      )
-      select id, workspace_id as workspaceId, previous_message_id as previousMessageId,
-             replaces_message_id as replacesMessageId, retained_from_message_id as retainedFromMessageId, depth, type, status,
-             origin_session_id as originSessionId, origin_run_id as originRunId,
-             updated_revision as updatedRevision, created_at as createdAt, updated_at as updatedAt
-      from chain order by depth asc
-    `).all({
-      headMessageId: session.headMessageId,
-      stopAtMessageId
-    }) as MessageRow[];
+  private listChannelContext(input: { workspaceId: string; sessionId: string }): MessageRow[] {
+    const session = this.requireSession(input.workspaceId, input.sessionId);
+    return new ModelContextResolver(this.db).readChannelContext({ ...session, sessionId: session.id });
   }
 
   private attachParts(rows: MessageRow[], operationRangeStartDepth?: number | null): HydratedMessage[] {

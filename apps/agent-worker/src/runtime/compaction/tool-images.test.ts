@@ -35,7 +35,7 @@ test("compaction plans image tool tail as an authorized path reference, summary 
   assert.match(JSON.stringify(wire), /provider-call.*repo\/screenshot\.png/);
   assert.equal(JSON.stringify(wire).includes("truncated preview"), false);
   assert.equal(JSON.stringify(wire).includes("image_ref"), false);
-  const plan = planCompaction({ source, profile: testProfile, mode: "manual" });
+  const plan = planCompaction({ source, profile: testProfile });
   assert.equal(plan.kind, "no_prefix");
 });
 
@@ -53,7 +53,7 @@ test("oversized earlier tool image call enters the summary prefix", () => {
   const part = block.message.parts[0]!;
   if (part.type !== "tool_call") throw new Error("invalid test fixture");
   part.input = { path: "repo/screenshot.png", longDescription: "x".repeat(110_000) };
-  const plan = planCompaction({ source, profile: testProfile, mode: "manual" });
+  const plan = planCompaction({ source, profile: testProfile });
   assert.equal(plan.kind, "planned");
   if (plan.kind === "planned") {
     assert.ok(plan.plan.prefixSourceBlockIds.includes(block.sourceMessageId));
@@ -132,6 +132,6 @@ test("compaction rejects forged image paths and execution ownership before plann
   ]) {
     const source = imageSource();
     mutate(source);
-    assert.throws(() => planCompaction({ source, profile: testProfile, mode: "manual" }), /image metadata/);
+    assert.throws(() => planCompaction({ source, profile: testProfile }), /image metadata/);
   }
 });

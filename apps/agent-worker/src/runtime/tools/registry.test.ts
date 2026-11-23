@@ -26,6 +26,7 @@ function createToolListContext(): ToolListContext {
     promptContext: {
       headMessageId: null,
       sessionRevision: 0,
+      historyEpoch: 0,
       system: "",
       messages: [],
       tools: [],

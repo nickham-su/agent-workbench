@@ -98,6 +98,7 @@ export function testSource(input?: {
     headMessageId: texts.length === 0 ? null : `m${texts.length}`,
     contextRootMessageId: null,
     sessionRevision: 7,
+    historyEpoch: 0,
     uiLocale: null,
     oneShotSystem: "summary system",
     pendingBoundary: input?.pending ? { reason: "pending_tool_execution", assistantMessageId: "pending", toolExecutionIds: ["execution"] } : null,

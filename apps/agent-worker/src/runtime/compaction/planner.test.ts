@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { AGENT_QUEUE_INPUT_POLICY_VERSION } from "@agent-workbench/shared";
 import { estimatePrimaryMaterializedBlock } from "./estimator-v1.js";
-import { COMPACTION_MODE_POLICIES, computeCompactionProfileFingerprint, planCompaction } from "./planner.js";
+import { computeCompactionProfileFingerprint, planCompaction } from "./planner.js";
 import { materializePrimaryBlocks } from "./primary-materializer.js";
 import { addAssistantReplay, testProfile, testSource } from "./test-fixtures.js";
 
@@ -11,7 +11,7 @@ function plannedSource() {
 }
 
 test("planner freezes the complete source split, costs, coordinates and non-wire plan identity", () => {
-  const result = planCompaction({ source: plannedSource(), profile: testProfile, mode: "manual" });
+  const result = planCompaction({ source: plannedSource(), profile: testProfile });
   assert.equal(result.kind, "planned");
   if (result.kind !== "planned") return;
   assert.equal(result.plan.planId.length > 0, true);
@@ -27,7 +27,6 @@ test("planner freezes the complete source split, costs, coordinates and non-wire
   assert.equal(result.plan.estimatedBeforeCost, result.plan.estimatedPrefixCost + result.plan.estimatedRetainedCost);
   assert.equal(result.plan.profileFingerprint.includes("secret"), false);
   assert.equal(result.plan.profileFingerprint.length, 64);
-  assert.equal(result.plan.modePolicy, COMPACTION_MODE_POLICIES.manual);
   assert.equal(JSON.stringify(result.plan).includes("providerOptions"), false);
   assert.equal(JSON.stringify(result.plan).includes("attachment_ref"), false);
 });
@@ -36,21 +35,21 @@ test("planner enforces exact 20k boundary and rejects 20,001 tail", () => {
   const exact = testSource({ texts: ["prefix", "x".repeat(54_489)] });
   const exactTail = materializePrimaryBlocks({ source: exact, profile: testProfile })[1]!;
   assert.equal(estimatePrimaryMaterializedBlock(exactTail).estimatedTokens, 20_000);
-  const exactResult = planCompaction({ source: exact, profile: testProfile, mode: "manual" });
+  const exactResult = planCompaction({ source: exact, profile: testProfile });
   assert.equal(exactResult.kind, "planned");
   if (exactResult.kind === "planned") assert.deepEqual(exactResult.plan.retainedSourceBlockIds, ["m2"]);
 
   const oversizedTail = testSource({ texts: ["prefix", "x".repeat(54_490)] });
   const oversizedPrimary = materializePrimaryBlocks({ source: oversizedTail, profile: testProfile })[1]!;
   assert.equal(estimatePrimaryMaterializedBlock(oversizedPrimary).estimatedTokens, 20_001);
-  assert.deepEqual(planCompaction({ source: oversizedTail, profile: testProfile, mode: "manual" }), {
+  assert.deepEqual(planCompaction({ source: oversizedTail, profile: testProfile }), {
     kind: "retained_tail_unavailable",
     reason: "budget",
   });
 });
 
 test("planner blocks pending source before materialization", () => {
-  const result = planCompaction({ source: testSource({ pending: true }), profile: testProfile, mode: "manual" });
+  const result = planCompaction({ source: testSource({ pending: true }), profile: testProfile });
   assert.deepEqual(result, {
     kind: "blocked",
     reason: "pending_tool_execution",
@@ -62,7 +61,6 @@ test("planner retains a recent user image under the ordinary tail budget", () =>
   const small = planCompaction({
     source: testSource({ texts: ["old ".repeat(14_000), "recent", "trigger"], mediaTrigger: true }),
     profile: testProfile,
-    mode: "manual",
   });
   assert.equal(small.kind, "planned");
   if (small.kind === "planned") {
@@ -79,27 +77,24 @@ test("planner can summarize a user image before a long completed tool loop", () 
     mediaTrigger: true,
   });
   for (const block of source.blocks.slice(1)) addAssistantReplay(block, "@ai-sdk/openai");
-  for (const mode of ["manual", "proactive"] as const) {
-    const result = planCompaction({ source, profile: testProfile, mode });
-    assert.equal(result.kind, "planned");
-    if (result.kind !== "planned") continue;
-    assert.deepEqual(result.plan.prefixSourceBlockIds, ["m1", "m2", "m3"]);
-    assert.deepEqual(result.plan.retainedSourceBlockIds, ["m4", "m5"]);
-    assert.ok(result.plan.estimatedRetainedCost <= 20_000);
-    const imageSummary = result.summaryBlocks.find(block => block.sourceBlockId === "m1");
-    assert.match(JSON.stringify(imageSummary), /Image path: repo\/screen\.png; contents not included in summary/);
-    assert.equal(JSON.stringify(imageSummary).includes("attachment_ref"), false);
-  }
+  const result = planCompaction({ source, profile: testProfile });
+  assert.equal(result.kind, "planned");
+  if (result.kind !== "planned") return;
+  assert.deepEqual(result.plan.prefixSourceBlockIds, ["m1", "m2", "m3"]);
+  assert.deepEqual(result.plan.retainedSourceBlockIds, ["m4", "m5"]);
+  assert.ok(result.plan.estimatedRetainedCost <= 20_000);
+  const imageSummary = result.summaryBlocks.find(block => block.sourceBlockId === "m1");
+  assert.match(JSON.stringify(imageSummary), /Image path: repo\/screen\.png; contents not included in summary/);
+  assert.equal(JSON.stringify(imageSummary).includes("attachment_ref"), false);
   source.interactiveInput = { version: AGENT_QUEUE_INPUT_POLICY_VERSION, interactive: true, inputReceiptIds: ["receipt"],
     inputs: [{ receiptId: "receipt", messageId: "m1", currentRunInput: true, attachments: [] }] };
-  assert.equal(planCompaction({ source, profile: testProfile, mode: "proactive" }).kind, "planned");
-  assert.equal(planCompaction({ source, profile: testProfile, mode: "proactive" }).kind, "planned");
+  assert.equal(planCompaction({ source, profile: testProfile }).kind, "planned");
 });
 
 test("planner handles an oversized latest block identically with or without a user image", () => {
   for (const mediaTrigger of [false, true]) {
     const oversized = testSource({ texts: ["old", "trigger ".repeat(15_000)], mediaTrigger });
-    assert.deepEqual(planCompaction({ source: oversized, profile: testProfile, mode: "manual" }), {
+    assert.deepEqual(planCompaction({ source: oversized, profile: testProfile }), {
       kind: "retained_tail_unavailable",
       reason: "budget",
     });
@@ -108,12 +103,12 @@ test("planner handles an oversized latest block identically with or without a us
 
 test("planner gives zero cost and no retained eligibility to projection-empty blocks", () => {
   const onlySummary = testSource({ texts: ["summary", "new"], types: ["compaction", "user"] });
-  assert.deepEqual(planCompaction({ source: onlySummary, profile: testProfile, mode: "manual" }), {
+  assert.deepEqual(planCompaction({ source: onlySummary, profile: testProfile }), {
     kind: "no_prefix",
     reason: "no_effective_prefix",
   });
   const empty = testSource({ texts: [""], types: ["user"] });
-  assert.deepEqual(planCompaction({ source: empty, profile: testProfile, mode: "manual" }), {
+  assert.deepEqual(planCompaction({ source: empty, profile: testProfile }), {
     kind: "no_prefix",
     reason: "projection_empty",
   });
@@ -123,19 +118,19 @@ test("planner gives zero cost and no retained eligibility to projection-empty bl
     partId: "empty",
     envelope: { version: 1, provider: { npm: "@ai-sdk/openai", api: "responses", providerId: "openai", model: "gpt-5" }, item: { type: "text", itemId: "empty-item" } },
   }];
-  const planned = planCompaction({ source: emptyTextReplay, profile: testProfile, mode: "manual" });
+  const planned = planCompaction({ source: emptyTextReplay, profile: testProfile });
   assert.equal(planned.kind, "no_prefix");
   assert.deepEqual(planned, { kind: "no_prefix", reason: "no_effective_prefix" });
-  const compatible = planCompaction({ source: emptyTextReplay, profile: { ...testProfile, provider: { ...testProfile.provider, npm: "@ai-sdk/openai-compatible" as const } }, mode: "manual" });
+  const compatible = planCompaction({ source: emptyTextReplay, profile: { ...testProfile, provider: { ...testProfile.provider, npm: "@ai-sdk/openai-compatible" as const } } });
   assert.deepEqual(compatible, { kind: "no_prefix", reason: "no_effective_prefix" });
 });
 
 test("assistant retained-start capability is derived from profile adapter semantics", () => {
   const source = testSource({ texts: ["old ".repeat(14_000), "assistant output"], types: ["user", "assistant"] });
-  const official = planCompaction({ source, profile: testProfile, mode: "manual" });
+  const official = planCompaction({ source, profile: testProfile });
   assert.equal(official.kind, "planned");
   const compatibleProfile = { ...testProfile, provider: { ...testProfile.provider, npm: "@ai-sdk/openai-compatible" as const } };
-  const compatible = planCompaction({ source, profile: compatibleProfile, mode: "manual" });
+  const compatible = planCompaction({ source, profile: compatibleProfile });
   assert.equal(compatible.kind, "retained_tail_unavailable");
 });
 
@@ -157,8 +152,7 @@ test("current Run receipt ownership does not pin ordinary historical input befor
   const source = plannedSource();
   source.interactiveInput = { version: AGENT_QUEUE_INPUT_POLICY_VERSION, interactive: true, inputReceiptIds: ["receipt"],
     inputs: [{ receiptId: "receipt", messageId: "m1", currentRunInput: true, attachments: [] }] };
-  assert.equal(planCompaction({ source, profile: testProfile, mode: "proactive" }).kind, "planned");
-  const confirmed = planCompaction({ source, profile: testProfile, mode: "proactive" });
+  const confirmed = planCompaction({ source, profile: testProfile });
   assert.equal(confirmed.kind, "planned");
   if (confirmed.kind === "planned") assert.deepEqual(confirmed.plan.prefixSourceBlockIds, ["m1"]);
 });
@@ -167,7 +161,7 @@ test("all ordinary visible inputs are included in compaction planning", () => {
   const source = testSource({ texts: ["old ".repeat(14_000), "ordinary history", "recent ".repeat(6_000), "trigger"] });
   source.interactiveInput = { version: AGENT_QUEUE_INPUT_POLICY_VERSION, interactive: true, inputReceiptIds: [],
     inputs: [{ receiptId: "receipt", messageId: "m2", currentRunInput: false, attachments: [] }] };
-  const result = planCompaction({ source, profile: testProfile, mode: "manual" });
+  const result = planCompaction({ source, profile: testProfile });
   assert.equal(result.kind, "planned");
   if (result.kind === "planned") {
     assert.ok(result.plan.prefixSourceBlockIds.includes("m2") || result.plan.retainedSourceBlockIds.includes("m2"));

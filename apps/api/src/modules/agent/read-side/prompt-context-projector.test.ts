@@ -14,7 +14,7 @@ test("PromptContextProjector composes cached static data with dynamic locale, me
   const projector = new PromptContextProjector(cache, {
     async resolveDynamicContext() {
       return {
-        headMessageId: "resolver-head", sessionRevision: 8,
+        headMessageId: "resolver-head", sessionRevision: 8, historyEpoch: 2,
         run: { runId: "run", subtaskDepth: 0, agentId: "agent", providerId: "provider", modelId: "model", triggerMessageId: "message-9", runKind: "user", executionPhase: "work_in_progress", uiLocale: "en-US" },
         pendingTools: [{ toolExecutionId: "execution-7", callPartId: "part-7", assistantMessageId: "message-7", status: "running" as const, toolName: "bash", toolCallId: "call", args: { command: "pwd" } }],
         lastResponseTotalTokens: 42, uiLocale: "en-US" as const,
@@ -54,6 +54,7 @@ test("PromptContextProjector composes cached static data with dynamic locale, me
   assert.deepEqual(first, {
     headMessageId: "resolver-head",
     sessionRevision: 8,
+    historyEpoch: 2,
     system: "static|runtime:en-US",
     messages: [{ role: "user", content: "dynamic message" }],
     tools: [{ name: "read", description: "Read", inputSchema: {} }],
@@ -99,7 +100,7 @@ test("PromptContextProjector passes every pending Assistant ID so transcript pro
   const projector = new PromptContextProjector(new RunPromptStaticCache(), {
     async resolveDynamicContext() {
       return {
-        headMessageId: "head", sessionRevision: 4,
+        headMessageId: "head", sessionRevision: 4, historyEpoch: 2,
         run: { runId: "run", subtaskDepth: null, agentId: "agent", providerId: "provider", modelId: "model", triggerMessageId: "trigger", runKind: "user", executionPhase: "work_pending", uiLocale: null },
         pendingTools, lastResponseTotalTokens: null, uiLocale: null,
         messages: [{ role: "user" as const, content: "history through earliest boundary" }],
@@ -132,7 +133,7 @@ test("PromptContextProjector refuses a response when terminal invalidation races
   const projector = new PromptContextProjector(cache, {
     async resolveDynamicContext() {
       return {
-        headMessageId: "head", sessionRevision: 1,
+        headMessageId: "head", sessionRevision: 1, historyEpoch: 2,
         run: { runId: "run", subtaskDepth: null, agentId: "agent", providerId: "provider", modelId: "model", triggerMessageId: null, runKind: "user", executionPhase: "work_pending", uiLocale: null },
         pendingTools: [], lastResponseTotalTokens: null, uiLocale: null, messages: [],
       };
@@ -166,7 +167,7 @@ test("PromptContextProjector reads fresh registered names on every request despi
   const projector = new PromptContextProjector(new RunPromptStaticCache(), {
     async resolveDynamicContext() {
       return {
-        headMessageId: "head", sessionRevision: 1,
+        headMessageId: "head", sessionRevision: 1, historyEpoch: 2,
         run: { runId: "run", subtaskDepth: null, agentId: "agent", providerId: "provider", modelId: "model", triggerMessageId: null, runKind: "user", executionPhase: "work_pending", uiLocale: null },
         pendingTools: [], lastResponseTotalTokens: null, uiLocale: null, messages: [],
       };
@@ -215,7 +216,7 @@ test("PromptContextProjector refreshes only the subtask description without muta
   const projector = new PromptContextProjector(new RunPromptStaticCache(), {
     async resolveDynamicContext() {
       return {
-        headMessageId: "head", sessionRevision: 1,
+        headMessageId: "head", sessionRevision: 1, historyEpoch: 2,
         run: { runId: "run", subtaskDepth: 0, agentId: "agent", providerId: "provider", modelId: "model", triggerMessageId: null, runKind: "user", executionPhase: "work_pending", uiLocale: null },
         pendingTools: [], lastResponseTotalTokens: null, uiLocale: null, messages: [],
       };

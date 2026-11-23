@@ -12,7 +12,7 @@ export function createInternalClient(params: { apiOrigin: string; internalToken:
     }
   }
 
-  async function request(method: "GET" | "POST", path: string, body?: unknown, pluginId?: string) {
+  async function request(method: "GET" | "POST", path: string, body?: unknown, pluginId?: string, signal?: AbortSignal) {
     const headers: Record<string, string> = {
       "x-awb-agent-internal-token": internalToken
     };
@@ -22,6 +22,7 @@ export function createInternalClient(params: { apiOrigin: string; internalToken:
     const res = await fetch(`${apiOrigin}${path}`, {
       method,
       headers,
+      ...(signal ? { signal } : {}),
       ...(method === "POST" ? { body: JSON.stringify(body ?? {}) } : {})
     });
     const json = await parseJsonSafe(res);
@@ -35,8 +36,8 @@ export function createInternalClient(params: { apiOrigin: string; internalToken:
   }
 
   return {
-    get(path: string, options?: { pluginId?: string }) {
-      return request("GET", path, undefined, options?.pluginId);
+    get(path: string, options?: { pluginId?: string; signal?: AbortSignal }) {
+      return request("GET", path, undefined, options?.pluginId, options?.signal);
     },
     post(path: string, body?: any, options?: { pluginId?: string }) {
       const pluginId = options?.pluginId ?? (typeof body?.pluginId === "string" ? body.pluginId : undefined);

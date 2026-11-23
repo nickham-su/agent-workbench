@@ -1,6 +1,6 @@
 import { test, type TestContext } from "node:test";
 import type { FastifyInstance } from "fastify";
-import { createMessageRunRecord, getMessageSessionById, getRunRecord } from "../agent-message.store.js";
+import { commitCompactionMessageForTest, createMessageRunRecord, getMessageSessionById, getRunRecord, startMessageRun } from "../agent-message.store.js";
 import { newSortableId } from "../../../utils/ids.js";
 import { createMessageSession } from "../agent-message.store.js";
 import { createP4Fixture } from "./p4-fixture.helpers.js";
@@ -206,6 +206,98 @@ test("Feishu 窄化读侧在无 todolist 时返回空结果，并验证 workspac
   const mismatch = await getFeishuSessionRead(fixture.app, { ...valid, path: "last-assistant-text", workspaceId: "workspace-other" });
   assert.equal(mismatch.statusCode, 404);
   assert.equal(mismatch.json().code, "SESSION_NOT_FOUND");
+});
+
+test("Feishu uses physical recency inside the current retained tail, excluding archive and sibling branches", async (t) => {
+  const fixture = await createP4Fixture(t, { agentWorkerConcurrency: 0 });
+  const { app, workspaceId, internalToken, db } = fixture;
+  const session = await createSession(app, workspaceId);
+  async function addReply(text: string, sessionId = session.id) {
+    const run = createMessageRunFixture({ fixture, sessionId });
+    const todoPartId = newSortableId("part");
+    const toolExecutionId = newSortableId("exec");
+    const assistant = createAssistantFixture({ fixture, sessionId, runId: run.runId,
+      parts: [
+        { id: todoPartId, position: 0, type: "tool_call", toolName: "todolist", input: {} },
+        { id: newSortableId("part"), position: 1, type: "text", text },
+      ],
+      executions: [{ id: toolExecutionId, callPartId: todoPartId, originSessionId: sessionId, originRunId: run.runId, status: "queued" }],
+    });
+    completeToolExecutionFixture({ fixture, sessionId, runId: run.runId, toolExecutionId, resultPreview: text });
+    const complete = await convergeCompletedRun({ app, workspaceId, internalToken, sessionId, runId: run.runId });
+    assert.equal(complete.statusCode, 200, complete.body);
+    return { ...run, ...assistant };
+  }
+  function compact(anchor: string) {
+    const source = getMessageSessionById(db, session.id)!;
+    return commitCompactionMessageForTest(db, { id: newSortableId("msg"), workspaceId, sessionId: session.id,
+      expectedHeadMessageId: source.headMessageId, expectedRevision: source.revision, textPartId: newSortableId("part"),
+      text: "summary excluded from replies", retainedFromMessageId: anchor, createdAt: Date.now() });
+  }
+  async function read(sessionId: string, text?: string) {
+    const input = { sessionId, workspaceId, token: internalToken, pluginId: "feishu" };
+    const last = await getFeishuSessionRead(app, { ...input, path: "last-assistant-text" });
+    assert.equal(last.statusCode, 200, last.body);
+    assert.deepEqual(last.json(), { found: text !== undefined, text: text ?? "" });
+    const todo = await getFeishuSessionRead(app, { ...input, path: "latest-todolist" });
+    assert.equal(todo.statusCode, 200, todo.body);
+    assert.equal(todo.json().execution?.resultPreview, text);
+  }
+
+  const archived = await addReply("archived");
+  const retained = await addReply("retained reply");
+  compact(retained.triggerMessageId);
+  await read(session.id, "retained reply");
+  const newer = await addReply("newer reply");
+  await read(session.id, "newer reply");
+  const fork = await app.inject({ method: "POST", url: "/api/agent/sessions/fork",
+    payload: { fromSessionId: session.id, fromMessageId: newer.assistantMessageId } });
+  assert.equal(fork.statusCode, 201, fork.body);
+
+  const currentUser = appendMessageFixture({ fixture, sessionId: session.id, type: "user", text: "current" });
+  compact(currentUser.messageId);
+  await read(session.id);
+  const siblingId = fork.json().id as string;
+  await read(siblingId, "newer reply");
+  await addReply("only in sibling branch", siblingId);
+  await read(siblingId, "only in sibling branch");
+  await read(session.id);
+  const final = await app.inject({ method: "GET", url: `/api/internal/agent/runs/${archived.runId}/final-text`,
+    headers: { "x-awb-agent-internal-token": internalToken } });
+  assert.equal(final.statusCode, 200, final.body);
+  assert.deepEqual(final.json(), { found: true, text: "archived" });
+});
+
+test("Feishu protected run status uses the selected Run's converged tuple and checks scope", async (t) => {
+  const fixture = await createP4Fixture(t, { agentWorkerConcurrency: 0 });
+  const { app, db, internalToken, workspaceId } = fixture;
+  const { id: sessionId } = await createSession(app, workspaceId);
+  const runId = newSortableId("run");
+  const createdAt = Date.now();
+  createMessageRunRecord(db, { runId, workspaceId, sessionId, triggerMessageId: null, agentId: "default", providerId: "ppchat",
+    modelId: "gpt-5.2", status: "running", runKind: "manual_compaction", createdAt });
+  startMessageRun(db, { workspaceId, sessionId, runId, updatedAt: createdAt });
+  const headers = { "x-awb-agent-internal-token": internalToken, "x-awb-plugin-id": "feishu" };
+  const url = `/api/internal/agent/sessions/${sessionId}/runs/${runId}?workspaceId=${workspaceId}`;
+  const read = () => app.inject({ method: "GET", url, headers });
+  assert.equal((await app.inject({ method: "GET", url })).statusCode, 401);
+  assert.equal((await app.inject({ method: "GET", url, headers: { ...headers, "x-awb-plugin-id": "other" } })).statusCode, 401);
+  assert.equal((await app.inject({ method: "GET", url: url.replace(sessionId, "other-session"), headers })).statusCode, 404);
+  assert.equal((await app.inject({ method: "GET", url: url.replace(workspaceId, "other-workspace"), headers })).statusCode, 404);
+  assert.equal((await app.inject({ method: "GET", url: `${url}&extra=1`, headers })).statusCode, 400);
+  const initial = await read();
+  assert.equal(initial.statusCode, 200, initial.body);
+  assert.deepEqual(initial.json(), { workspaceId, sessionId, runId, runKind: "manual_compaction", updatedAt: createdAt, status: "running", code: null, detail: null });
+  const intent = await app.inject({ method: "POST", url: "/api/internal/agent/runs/terminal-intent", headers,
+    payload: { workspaceId, sessionId, runId, status: "failed", code: "compaction_background_in_progress", detail: null, updatedAt: createdAt + 1 } });
+  assert.equal(intent.statusCode, 200, intent.body);
+  assert.equal((await read()).json().status, "running");
+  const converged = await convergeCompletedRun({ app, workspaceId, sessionId, runId, internalToken, persistIntent: false, updatedAt: createdAt + 2 });
+  assert.equal(converged.statusCode, 200, converged.body);
+  const result = await read();
+  assert.equal(result.statusCode, 200, result.body);
+  const { status, code, detail } = result.json();
+  assert.deepEqual({ status, code, detail }, { status: "failed", code: "compaction_background_in_progress", detail: null });
 });
 
 test("internal runs/:runId/final-text 返回最终 assistant 文本", async (t: TestContext) => {

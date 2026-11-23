@@ -41,7 +41,10 @@ import {
   getMessageSession,
   startMessageRun,
 } from "./agent-message.store.js";
-import { AgentApiEndpoints } from "@agent-workbench/shared/internal-contracts/agent-api";
+import { primaryProjectionIdentity } from "@agent-workbench/shared";
+import {
+  AgentApiEndpoints, type AgentApiExecutionProfileResponse, type AgentApiReadCompactionSourceResponse,
+} from "@agent-workbench/shared/internal-contracts/agent-api";
 import { readScheduledExecution } from "../scheduled-tasks/scheduled-task.store.js";
 
 type InternalRpcCall = { method: string; url: string; body: unknown; responseBody?: unknown; statusCode?: number };
@@ -1486,14 +1489,17 @@ test("Worker Compaction internal route enforces persistent Run kind intent seman
   const internal = { "x-awb-agent-internal-token": fixture.ctx.agentInternalToken };
   const path = AgentApiEndpoints.commitCompactionWithTerminalIntent.path;
   const createRun = (sessionId: string, runId: string, runKind: "manual_compaction" | "user" | "subtask", createdAt: number) => {
-    const userMessageId = newSortableId("msg");
-    appendMessage(fixture.db, {
-      id: userMessageId, workspaceId: fixture.workspaceId, sessionId,
-      expectedHeadMessageId: getMessageSession(fixture.db, fixture.workspaceId, sessionId)!.headMessageId,
-      expectedRevision: getMessageSession(fixture.db, fixture.workspaceId, sessionId)!.revision,
-      type: "user", status: "completed", originRunId: null,
-      parts: [{ id: newSortableId("part"), position: 0, type: "text", text: `${runKind} context` }], createdAt,
-    });
+    const appendUser = (text: string, at: number) => {
+      const id = newSortableId("msg");
+      const state = getMessageSession(fixture.db, fixture.workspaceId, sessionId)!;
+      appendMessage(fixture.db, { id, workspaceId: fixture.workspaceId, sessionId,
+        expectedHeadMessageId: state.headMessageId, expectedRevision: state.revision,
+        type: "user", status: "completed", originRunId: null,
+        parts: [{ id: newSortableId("part"), position: 0, type: "text", text }], createdAt: at });
+      return id;
+    };
+    if (runKind !== "manual_compaction") appendUser("old prefix", createdAt - 1);
+    const userMessageId = appendUser(`${runKind} context`, createdAt);
     createMessageRunRecord(fixture.db, {
       runId, workspaceId: fixture.workspaceId, sessionId, triggerMessageId: userMessageId,
       agentId: "default", providerId: "ppchat", modelId: "gpt-5.2", runKind,
@@ -1509,6 +1515,25 @@ test("Worker Compaction internal route enforces persistent Run kind intent seman
     expectedHeadMessageId: head, expectedRevision, retainedFromMessageId: null,
     summaryText: "summary", createdAt,
   });
+  const frozenRequestFor = async (request: ReturnType<typeof requestFor>) => {
+    const { workspaceId, sessionId, runId } = request;
+    const scope = { workspaceId, sessionId, runId };
+    const sourceResponse = await requestJson<AgentApiReadCompactionSourceResponse>(fixture.baseUrl, {
+      ...AgentApiEndpoints.getCompactionSource, headers: internal,
+      body: { ...scope, expected: { headMessageId: request.expectedHeadMessageId, sessionRevision: request.expectedRevision } },
+    });
+    assert.equal(sourceResponse.response.status, 200, sourceResponse.text);
+    const source = sourceResponse.json;
+    assert.ok(!("outcome" in source) && source.headMessageId);
+    const profileResponse = await requestJson<AgentApiExecutionProfileResponse>(fixture.baseUrl, {
+      ...AgentApiEndpoints.getExecutionProfile, headers: internal, body: scope,
+    });
+    assert.equal(profileResponse.response.status, 200);
+    return { ...request, retainedFromMessageId: request.expectedHeadMessageId,
+      candidate: { cutoffMessageId: source.headMessageId, contextRootMessageId: source.contextRootMessageId,
+        historyEpoch: source.historyEpoch, projectionIdentity: primaryProjectionIdentity(profileResponse.json) } };
+  };
+
 
   const manualRunId = newSortableId("run");
   const manual = createRun(session.id, manualRunId, "manual_compaction", 100);
@@ -1536,7 +1561,7 @@ test("Worker Compaction internal route enforces persistent Run kind intent seman
   assert.equal((fixture.db.prepare("select count(*) as count from agent_message where origin_run_id = ? and type = 'compaction'").get(userRunId) as { count: number }).count, 0);
   const userArtifact = await requestJson<{ result: string }>(fixture.baseUrl, {
     method: "POST", path, headers: internal,
-    body: requestFor(userSession.id, userRunId, user.userMessageId, user.expectedRevision, 202),
+    body: await frozenRequestFor(requestFor(userSession.id, userRunId, user.userMessageId, user.expectedRevision, 202)),
   });
   assert.equal(userArtifact.response.status, 200, userArtifact.text);
   assert.equal(userArtifact.json.result, "updated");
@@ -1554,7 +1579,7 @@ test("Worker Compaction internal route enforces persistent Run kind intent seman
   assert.equal((fixture.db.prepare("select count(*) as count from agent_message where origin_run_id = ? and type = 'compaction'").get(subtaskRunId) as { count: number }).count, 0);
   const subtaskArtifact = await requestJson<{ result: string }>(fixture.baseUrl, {
     method: "POST", path, headers: internal,
-    body: requestFor(subtaskSession.id, subtaskRunId, subtask.userMessageId, subtask.expectedRevision, 302),
+    body: await frozenRequestFor(requestFor(subtaskSession.id, subtaskRunId, subtask.userMessageId, subtask.expectedRevision, 302)),
   });
   assert.equal(subtaskArtifact.response.status, 200, subtaskArtifact.text);
   assert.equal(subtaskArtifact.json.result, "updated");

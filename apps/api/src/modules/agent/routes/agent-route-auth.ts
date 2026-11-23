@@ -23,3 +23,22 @@ export function assertOnlyAllowedBodyKeys(req: FastifyRequest, allowedKeys: Read
     if (!allowedKeys.has(key)) throw new HttpError(400, "request body contains unknown field", "AGENT_REQUEST_UNKNOWN_FIELD");
   }
 }
+
+export function assertStrictRunStatusRequest(req: FastifyRequest) {
+  const rawQuery = req.raw.url?.split("?", 2)[1] ?? "";
+  const query = new URLSearchParams(rawQuery);
+  if (
+    [...query.keys()].some((key) => key !== "workspaceId")
+    || query.getAll("workspaceId").length !== 1
+    || !query.get("workspaceId")?.trim()
+  ) {
+    throw new HttpError(400, "invalid run status query", "AGENT_RUN_STATUS_QUERY_INVALID");
+  }
+  const { sessionId, runId } = req.params as { sessionId?: unknown; runId?: unknown };
+  if (
+    typeof sessionId !== "string" || sessionId.trim().length === 0
+    || typeof runId !== "string" || runId.trim().length === 0
+  ) {
+    throw new HttpError(400, "invalid run status path", "AGENT_RUN_STATUS_PATH_INVALID");
+  }
+}

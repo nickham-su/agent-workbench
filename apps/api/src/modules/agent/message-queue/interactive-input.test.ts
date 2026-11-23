@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
-import { AGENT_QUEUE_INPUT_POLICY_VERSION } from "@agent-workbench/shared";
+import { AGENT_QUEUE_INPUT_POLICY_VERSION, primaryProjectionIdentity } from "@agent-workbench/shared";
 import type { AgentApiPromptContextResponse, AgentInteractiveInputBinding } from "@agent-workbench/shared/internal-contracts/agent-api";
-import { appendStreamingAssistant, flushStreamingParts, completeAssistantWithExecutions, replaceStreamingAssistant, resumeStreamingAssistant, updateToolExecution, getToolExecution, getMessageSessionHead, getMessage, getRunRecord, createMessageSession, commitCompactionMessageWithRunFence, convergeRunTerminal, persistRunTerminalIntent, updateMessageRunNotice, revertBeforeUserMessage } from "../agent-message.store.js";
+import { appendStreamingAssistant, flushStreamingParts, completeAssistantWithExecutions, replaceStreamingAssistant, discardStreamingAssistant, resumeStreamingAssistant, updateToolExecution, getToolExecution, getMessageSessionHead, getMessage, getRunRecord, createMessageSession, commitRunCompaction, convergeRunTerminal, persistRunTerminalIntent, updateMessageRunNotice, revertBeforeUserMessage } from "../agent-message.store.js";
 import { ModelContextResolver, projectModelContextToPrompt } from "../read-side/model-context-resolver.js";
 import { RuntimeTranscriptProjector, UNKNOWN_TOOL_EXECUTION_RESULT } from "../read-side/runtime-transcript-projector.js";
 import { AgentRuntime } from "../agent.runtime.js";
@@ -19,7 +19,7 @@ async function fixture(t: TestContext) {
     const resolved = resolver.resolve(input);
     const projected = projectModelContextToPrompt({ workspaceId: input.workspaceId, triggerMessageId: resolved.run!.triggerMessageId, resolved,
       projector: new RuntimeTranscriptProjector(), stopBeforeAssistantMessageIds: resolved.pendingAssistantMessageIds, includeReplayOnlyAssistants: true });
-    return { headMessageId: resolved.headMessageId, sessionRevision: resolved.sessionRevision, system: "trusted test system", messages: projected.messages as AgentApiPromptContextResponse["messages"],
+    return { headMessageId: resolved.headMessageId, sessionRevision: resolved.sessionRevision, historyEpoch: resolved.historyEpoch, system: "trusted test system", messages: projected.messages as AgentApiPromptContextResponse["messages"],
       providerReplay: projected.providerReplay, interactiveInput: resolved.interactiveInput, workspaceRepoNames: [], tools: [], pendingTools: resolved.pendingTools,
       lastResponseTotalTokens: resolved.lastResponseTotalTokens, uiLocale: null, externalSkills: [] };
   };
@@ -55,6 +55,47 @@ test("interactive create and input binding commit together; a stale input set/re
   assert.ok(f.db.prepare("select 1 from agent_queue_input_binding where assistant_message_id=? and state='active'").get(a.id));
   assert.equal(resumeStreamingAssistant(f.db, { ...f.run, messageId: a.id, inputBinding: a.inputBinding }), "updated");
   assert.equal(resumeStreamingAssistant(f.db, { ...f.run, messageId: a.id, inputBinding: { ...a.inputBinding, snapshotHash: "0".repeat(64) } }), "ignored");
+});
+
+test("discard and retry begin rebind only the receipts already injected into the Run", async t => {
+  const f = await fixture(t);
+  const early = await f.accept("before-first-injection", "injected before request");
+  const prepared = await f.inputs.prepare({ ...f.run, operationId: "prepare-first-attempt" });
+  assert.equal(prepared.decision, "prepare");
+  const injected = f.inputs.inject({ ...f.run, operationId: "inject-first-attempt",
+    expectedHeadMessageId: prepared.context.headMessageId, expectedRevision: prepared.context.sessionRevision,
+    receiptIds: [early.receipt.id], preparationSnapshotHash: prepared.preparationSnapshotHash, estimatorVersion: prepared.estimatorVersion });
+  assert.equal(injected.queue.pendingCount, 0);
+  const first = await f.assistant();
+  assert.deepEqual(first.inputBinding.inputReceiptIds, [f.first.receipt.id, early.receipt.id]);
+  const now = Date.now();
+  assert.equal(updateMessageRunNotice(f.db, { ...f.run, runNoticeText: "retry", retryCount: 1, nextRetryAt: now + 2_000, updatedAt: now }), "updated");
+  let finishBackoff!: () => void;
+  const backoff = new Promise<void>(resolve => { finishBackoff = resolve; });
+  const discardAfterBackoff = backoff.then(() => discardStreamingAssistant(f.db, { ...f.run, messageId: first.id, updatedAt: now + 1 }));
+  const late = await f.accept("during-backoff", "not submitted during retry");
+  assert.equal(f.store.get(scope, late.receipt.id).status, "queued");
+  assert.deepEqual((await f.getContext(f.run)).interactiveInput?.activeAssistantBinding, { messageId: first.id, inputBinding: first.inputBinding });
+  finishBackoff();
+  assert.equal(await discardAfterBackoff, "updated");
+  assert.equal((f.db.prepare("select state from agent_queue_input_binding where assistant_message_id=?").get(first.id) as { state: string }).state, "superseded");
+  const current = getMessageSessionHead(f.db, scope)!;
+  const retry = { expectedHeadMessageId: current.headMessageId, expectedRevision: current.revision };
+  const binding = await f.binding();
+  assert.deepEqual(binding.inputReceiptIds, first.inputBinding.inputReceiptIds);
+  assert.equal(binding.inputRevision, first.inputBinding.inputRevision + 2);
+  const request = { ...f.run, ...retry, id: "retry-assistant", retry, createdAt: now + 2 };
+  assert.throws(() => appendStreamingAssistant(f.db, { ...request, inputBinding: first.inputBinding }), errorIs(409));
+  assert.deepEqual(getMessageSessionHead(f.db, scope), current);
+  appendStreamingAssistant(f.db, { ...request, inputBinding: binding });
+  const retried = await f.getContext(f.run);
+  assert.deepEqual(retried.interactiveInput?.activeAssistantBinding, { messageId: request.id, inputBinding: binding });
+  assert.match(JSON.stringify(retried.messages), /injected before request/);
+  assert.doesNotMatch(JSON.stringify(retried.messages), /not submitted during retry/);
+  assert.equal(f.store.get(scope, early.receipt.id).status, "injected");
+  assert.equal(f.store.get(scope, late.receipt.id).status, "queued");
+  assert.equal(f.store.snapshot(scope).pendingCount, 1);
+  assert.equal((f.db.prepare("select count(*) as n from agent_message where type='user'").get() as { n: number }).n, 2);
 });
 
 test("two-tool round remains closed to injection until every result; legal completion preserves input ownership", async t => {
@@ -225,11 +266,20 @@ test("ordinary input history can be compacted without an input-state retained bo
   const prepared = await f.inputs.prepare({ ...f.run, operationId: "prepare-for-compact" }); assert.equal(prepared.decision, "prepare");
   const injected = f.inputs.inject({ ...f.run, operationId: "inject-for-compact", expectedHeadMessageId: prepared.context.headMessageId,
     expectedRevision: prepared.context.sessionRevision, receiptIds: [second.receipt.id], preparationSnapshotHash: prepared.preparationSnapshotHash, estimatorVersion: prepared.estimatorVersion });
-  const input = { ...f.run, id: "compaction", expectedHeadMessageId: injected.headMessageId, expectedRevision: injected.revision,
-    textPartId: "summary", text: "ordinary history summary", createdAt: Date.now() };
-  assert.ok(commitCompactionMessageWithRunFence(f.db, input));
+  const source = f.resolver.resolveForCompaction({ ...f.run, expected: { headMessageId: injected.headMessageId, sessionRevision: injected.revision } });
+  assert.ok(!("outcome" in source) && source.headMessageId);
+  const run = getRunRecord(f.db, f.runId)!;
+  const profile = { provider: { id: run.providerId, npm: "@ai-sdk/openai" as const }, model: { id: run.modelId } };
+  const input = { ...f.run, id: "compaction", manual: false, expectedHeadMessageId: injected.headMessageId, expectedRevision: injected.revision,
+    textPartId: "summary", text: "ordinary history summary", createdAt: Date.now(), retainedFromMessageId: source.headMessageId,
+    candidate: { cutoffMessageId: source.headMessageId, contextRootMessageId: source.contextRootMessageId, historyEpoch: source.historyEpoch,
+      projectionIdentity: primaryProjectionIdentity(profile) } };
+  assert.throws(() => commitRunCompaction(f.db, { ...input, expectedHeadMessageId: prepared.context.headMessageId,
+    expectedRevision: prepared.context.sessionRevision }, () => profile), /SESSION_HEAD_CONFLICT/);
+  assert.ok(commitRunCompaction(f.db, input, () => profile));
   assert.ok(getMessage(f.db, input.id));
-  assert.throws(() => commitCompactionMessageWithRunFence(f.db, { ...input, id: "stale-compaction" }), /SESSION_HEAD_CONFLICT/);
+  assert.throws(() => commitRunCompaction(f.db, { ...input, id: "stale-compaction" }, () => profile), /invalid_candidate/);
+  assert.equal(getMessage(f.db, "stale-compaction"), null);
   assert.equal(f.store.get(scope, f.first.receipt.id).injected_run_id, f.runId);
 });
 

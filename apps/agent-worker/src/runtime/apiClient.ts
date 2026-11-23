@@ -30,8 +30,8 @@ import {
   type AgentApiMessagesContextResponse,
   AgentApiMessagesContextResponseSchema,
   type AgentApiCompactionSourceRequest,
-  type AgentApiCompactionSourceResponse,
-  AgentApiCompactionSourceResponseSchema,
+  type AgentApiReadCompactionSourceResponse,
+  AgentApiReadCompactionSourceResponseSchema,
   type AgentApiArchiveReadRequest,
   type AgentApiArchiveSearchRequest,
   type AgentApiArchivePageResponse,
@@ -456,6 +456,7 @@ export class AgentApiClient {
       forceStrictResponseValidation?: boolean;
       abortSignal?: AbortSignal;
       timeoutMs?: number;
+      singleAttempt?: boolean;
     },
   ) {
     const method = options.method;
@@ -467,7 +468,7 @@ export class AgentApiClient {
       : configuredPolicy.timeoutMs == null
         ? requestedTimeoutMs
         : Math.min(configuredPolicy.timeoutMs, requestedTimeoutMs);
-    const policy = { ...configuredPolicy, timeoutMs };
+    const policy = { ...configuredPolicy, timeoutMs, maxRetries: options.singleAttempt ? 0 : configuredPolicy.maxRetries };
     const startedAt = Date.now();
     for (let attempt = 1; attempt <= policy.maxRetries + 1; attempt += 1) {
       try {
@@ -705,17 +706,28 @@ export class AgentApiClient {
   }
 
   async createStreamingAssistant(input: AgentApiCreateStreamingAssistantRequest) {
-    return await this.request<AgentApiCreateStreamingAssistantResponse>(
-      AgentApiEndpoints.createStreamingAssistant.path,
-      {
-        method: AgentApiEndpoints.createStreamingAssistant.method,
-        body: input,
-        conflictAsError: true,
-        responseSchema: AgentApiCreateStreamingAssistantResponseSchema,
-        responseEndpoint: AgentApiEndpoints.createStreamingAssistant.path,
-        policy: AgentApiClient.publicMethodPolicies.createStreamingAssistant,
-      },
-    );
+    const { path, method } = AgentApiEndpoints.createStreamingAssistant;
+    const response = await this.request<AgentApiCreateStreamingAssistantResponse>(path, {
+      method,
+      body: input,
+      conflictAsError: true,
+      responseSchema: AgentApiCreateStreamingAssistantResponseSchema,
+      responseEndpoint: path,
+      policy: AgentApiClient.publicMethodPolicies.createStreamingAssistant,
+      forceStrictResponseValidation: input.retry !== undefined,
+    });
+    if (input.retry) {
+      const { message } = response;
+      if (message.id !== input.messageId || message.workspaceId !== input.workspaceId
+        || message.type !== "assistant" || message.status !== "streaming"
+        || message.originSessionId !== input.sessionId || message.originRunId !== input.runId
+        || message.previousMessageId !== input.retry.expectedHeadMessageId || message.replacesMessageId !== null
+        || message.updatedRevision !== input.retry.expectedRevision + 1 || message.createdAt !== input.createdAt
+        || message.parts.length !== 0) {
+        throw new InternalRpcInvalidResponseError({ method, endpoint: path, stage: "schema" });
+      }
+    }
+    return response;
   }
 
   async flushAssistantParts(input: AgentApiFlushAssistantPartsRequest) {
@@ -759,6 +771,7 @@ export class AgentApiClient {
       responseSchema: AgentApiFencedWriteResponseSchema,
       responseEndpoint: AgentApiEndpoints.discardStreamingAssistant.path,
       policy: AgentApiClient.publicMethodPolicies.discardStreamingAssistant,
+      forceStrictResponseValidation: true,
     });
   }
 
@@ -959,12 +972,12 @@ export class AgentApiClient {
     input: AgentApiCompactionSourceRequest,
     options?: { abortSignal?: AbortSignal; timeoutMs?: number },
   ) {
-    return this.request<AgentApiCompactionSourceResponse>(
+    return this.request<AgentApiReadCompactionSourceResponse>(
       AgentApiEndpoints.getCompactionSource.path,
       {
         method: AgentApiEndpoints.getCompactionSource.method,
         body: input,
-        responseSchema: AgentApiCompactionSourceResponseSchema,
+        responseSchema: AgentApiReadCompactionSourceResponseSchema,
         responseEndpoint: AgentApiEndpoints.getCompactionSource.path,
         policy: AgentApiClient.publicMethodPolicies.getCompactionSource,
         abortSignal: options?.abortSignal,
@@ -977,24 +990,34 @@ export class AgentApiClient {
     input: AgentApiCommitCompactionWithTerminalIntentRequest,
     options?: { abortSignal?: AbortSignal; timeoutMs?: number },
   ) {
-    return this.request<AgentApiCommitCompactionResponse>(
-      AgentApiEndpoints.commitCompactionWithTerminalIntent.path,
-      {
-        method: AgentApiEndpoints.commitCompactionWithTerminalIntent.method,
+    const { path, method } = AgentApiEndpoints.commitCompactionWithTerminalIntent;
+    let response: AgentApiCommitCompactionResponse;
+    try {
+      response = await this.request<AgentApiCommitCompactionResponse>(path, {
+        method,
         body: input,
-        conflictAsError: true,
         responseSchema: AgentApiCommitCompactionResponseSchema,
-        responseEndpoint: AgentApiEndpoints.commitCompactionWithTerminalIntent.path,
+        responseEndpoint: path,
         policy: AgentApiClient.publicMethodPolicies.commitCompactionWithTerminalIntent,
+        forceStrictResponseValidation: true,
         abortSignal: options?.abortSignal,
         timeoutMs: options?.timeoutMs,
-      },
-    );
+      });
+    } catch (error) {
+      if (error instanceof InternalRpcHttpError && error.status === 409 && error.apiCode === "SESSION_HEAD_CONFLICT") {
+        throw new ApiConflictError("context conflict");
+      }
+      throw error;
+    }
+    if (response.result === "updated" && response.summaryMessageId !== input.messageId) {
+      throw new InternalRpcInvalidResponseError({ method, endpoint: path, stage: "schema" });
+    }
+    return response;
   }
 
   async confirmCompactionCommit(
     input: AgentApiConfirmCompactionCommitRequest,
-    options?: { abortSignal?: AbortSignal; timeoutMs?: number },
+    options?: { abortSignal?: AbortSignal; timeoutMs?: number; singleAttempt?: boolean },
   ) {
     return this.request<AgentApiConfirmCompactionCommitResponse>(
       AgentApiEndpoints.confirmCompactionCommit.path,
@@ -1004,6 +1027,8 @@ export class AgentApiClient {
         responseSchema: AgentApiConfirmCompactionCommitResponseSchema,
         responseEndpoint: AgentApiEndpoints.confirmCompactionCommit.path,
         policy: AgentApiClient.publicMethodPolicies.confirmCompactionCommit,
+        forceStrictResponseValidation: true,
+        singleAttempt: options?.singleAttempt,
         abortSignal: options?.abortSignal,
         timeoutMs: options?.timeoutMs,
       },

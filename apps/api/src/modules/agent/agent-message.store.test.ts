@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import Database from "better-sqlite3";
 import { test } from "node:test";
+import { primaryProjectionIdentity } from "@agent-workbench/shared";
+import { ModelContextResolver } from "./read-side/model-context-resolver.js";
+import { upsertWorkspaceDeletionIntent } from "../workspaces/workspace-deletion.store.js";
 import { initSchema } from "../../infra/db/schema.js";
 import { SqliteRunLifecyclePersistence } from "./lifecycle/sqlite-run-lifecycle-persistence.js";
 import {
@@ -11,18 +17,18 @@ import {
   appendMessage,
   appendStreamingAssistant,
   commitCompactionMessageForTest,
-  commitCompactionMessageWithRunFence,
+  commitRunCompaction,
+  CompactionCommitRejectedError,
+  confirmCompactionCommit,
   completeAssistantWithExecutions,
   completeTerminalAssistantWithIntent,
   convergeRunTerminal,
-  commitCompactionWithTerminalIntent,
   createMessageRunRecord,
   createMessageSession,
   discardStreamingAssistant,
   flushStreamingParts,
   getMessage,
   getPersistedRunTerminalIntent,
-  hasCommittedCompactionArtifact,
   getMessageRunState,
   getRunRecord,
   getSessionSelectionAgentId,
@@ -41,8 +47,8 @@ import {
   updateToolExecution
 } from "./agent-message.store.js";
 
-function createDb() {
-  const db = new Database(":memory:");
+function createDb(filename = ":memory:") {
+  const db = new Database(filename);
   db.pragma("foreign_keys = ON");
   initSchema(db);
   db.prepare("insert into workspaces (id,dir_name,title,path,created_at,updated_at) values ('ws-a','ws-a','Workspace A','/workspace/a',1,1)").run();
@@ -50,37 +56,52 @@ function createDb() {
   return db;
 }
 function session(db: Database.Database, id = "s-a", workspaceId = "ws-a") { createMessageSession(db, { id, workspaceId, title: id, kind: "primary", createdAt: 1 }); }
-function activate(db: Database.Database, sessionId = "s-a", workspaceId = "ws-a", runId = "run-a") {
-  createMessageRunRecord(db, { runId, workspaceId, sessionId, triggerMessageId: null, agentId: "agent", providerId: "provider", modelId: "model", status: "running", createdAt: 1 });
+function activate(db: Database.Database, sessionId = "s-a", workspaceId = "ws-a", runId = "run-a", runKind?: "manual_compaction") {
+  createMessageRunRecord(db, { runId, workspaceId, sessionId, triggerMessageId: null, agentId: "agent", providerId: "provider", modelId: "model", runKind, status: "running", createdAt: 1 });
   db.prepare("update session_run_state set status='running',active_run_id=? where workspace_id=? and session_id=?").run(runId, workspaceId, sessionId);
 }
 
-test("compaction notice uses the session revision, and atomic commit clears it before late RPCs", () => {
+type CompactionCommit = Parameters<typeof commitRunCompaction>[1];
+const commitManual = (db: Database.Database, input: Omit<CompactionCommit, "manual">) =>
+  commitRunCompaction(db, { ...input, manual: true });
+
+function commitFromUserCutoff(db: Database.Database, input: Omit<CompactionCommit, "manual" | "candidate" | "retainedFromMessageId">) {
+  const profile = primaryProfile();
+  const cutoff = input.expectedHeadMessageId!;
+  return commitRunCompaction(db, { ...input, manual: false, retainedFromMessageId: cutoff, candidate: {
+    cutoffMessageId: cutoff, contextRootMessageId: cutoff, historyEpoch: 0, projectionIdentity: primaryProjectionIdentity(profile),
+  } }, () => profile);
+}
+
+test("automatic compaction preserves foreground retry state and rejects stale notice updates", () => {
   const db = createDb(); session(db); activate(db);
-  appendMessage(db, { id: "user", workspaceId: "ws-a", sessionId: "s-a", expectedHeadMessageId: null, expectedRevision: 0, type: "user", status: "completed", parts: [], createdAt: 2 });
+  appendMessage(db, { id: "user", workspaceId: "ws-a", sessionId: "s-a", expectedHeadMessageId: null, expectedRevision: 0, type: "user", status: "completed", parts: [{ id: "anchor-text", position: 0, type: "text", text: "anchor" }], createdAt: 2 });
   const notice = { workspaceId: "ws-a", sessionId: "s-a", runId: "run-a", runNoticeText: "compaction retry", modelRequestError: { statusCode: 503, responseBody: "previous failure", message: "HTTP 503", truncated: false }, compactionExpectedRevision: 1, retryCount: 2, nextRetryAt: 30, updatedAt: 3 };
   assert.equal(updateMessageRunNotice(db, notice), "updated");
   assert.deepEqual({ text: getMessageRunState(db, "ws-a", "s-a")!.runNoticeText, count: getMessageRunState(db, "ws-a", "s-a")!.retryCount }, { text: "compaction retry", count: 2 });
-  assert.ok(commitCompactionMessageWithRunFence(db, {
+  assert.ok(commitFromUserCutoff(db, {
     id: "summary", workspaceId: "ws-a", sessionId: "s-a", runId: "run-a",
     expectedHeadMessageId: "user", expectedRevision: 1, textPartId: "part", text: "summary", createdAt: 4,
   }));
   const state = getMessageRunState(db, "ws-a", "s-a")!;
-  assert.equal(state.runNoticeText, ""); assert.equal(state.retryCount, 0); assert.equal(state.nextRetryAt, null); assert.equal(state.modelRequestError, null);
+  assert.equal(state.runNoticeText, notice.runNoticeText);
+  assert.equal(state.retryCount, notice.retryCount);
+  assert.equal(state.nextRetryAt, notice.nextRetryAt);
+  assert.deepEqual(state.modelRequestError, notice.modelRequestError);
   assert.equal(updateMessageRunNotice(db, { ...notice, updatedAt: 5 }), "updated", "stale revision is not a fence failure");
-  assert.equal(getMessageRunState(db, "ws-a", "s-a")!.runNoticeText, "");
+  assert.equal(getMessageRunState(db, "ws-a", "s-a")!.runNoticeText, notice.runNoticeText);
   db.prepare("update session_run_state set status='idle', active_run_id=null where workspace_id='ws-a' and session_id='s-a'").run();
   assert.equal(updateMessageRunNotice(db, notice), "ignored", "lost Run fence remains distinguishable from stale revision");
 });
 
 test("a pending cancellation intent rejects a late proactive compaction commit", () => {
   const db = createDb(); session(db); activate(db);
-  appendMessage(db, { id: "user", workspaceId: "ws-a", sessionId: "s-a", expectedHeadMessageId: null, expectedRevision: 0, type: "user", status: "completed", parts: [], createdAt: 2 });
+  appendMessage(db, { id: "user", workspaceId: "ws-a", sessionId: "s-a", expectedHeadMessageId: null, expectedRevision: 0, type: "user", status: "completed", parts: [{ id: "anchor-text", position: 0, type: "text", text: "anchor" }], createdAt: 2 });
   persistRunTerminalIntent(db, { workspaceId: "ws-a", sessionId: "s-a", runId: "run-a", status: "cancelled", code: "run_cancelled", detail: null, updatedAt: 3 });
-  assert.equal(commitCompactionMessageWithRunFence(db, {
+  assert.throws(() => commitFromUserCutoff(db, {
     id: "summary", workspaceId: "ws-a", sessionId: "s-a", runId: "run-a", expectedHeadMessageId: "user", expectedRevision: 1,
     textPartId: "part", text: "summary", createdAt: 4,
-  }), null);
+  }), rejected("run_fence_lost"));
   assert.equal(getMessage(db, "summary"), null);
   assert.deepEqual(getPersistedRunTerminalIntent(db, { workspaceId: "ws-a", sessionId: "s-a", runId: "run-a" }),
     { status: "cancelled", code: "run_cancelled", detail: null });
@@ -208,18 +229,20 @@ test("compaction confirmation retains owned artifact after head advances and int
   createMessageRunRecord(db, { runId: "manual-run", workspaceId: "ws-a", sessionId: "s-a", triggerMessageId: null, agentId: "agent", providerId: "provider", modelId: "model", runKind: "manual_compaction", status: "running", createdAt: 1 });
   db.prepare("update session_run_state set status='running',active_run_id='manual-run' where workspace_id='ws-a' and session_id='s-a'").run();
   appendMessage(db, { id: "start", workspaceId: "ws-a", sessionId: "s-a", expectedHeadMessageId: null, expectedRevision: 0, type: "user", status: "completed", parts: [], createdAt: 2 });
-  const message = commitCompactionWithTerminalIntent(db, {
+  const request = {
     id: "summary", workspaceId: "ws-a", sessionId: "s-a", runId: "manual-run", expectedHeadMessageId: "start", expectedRevision: 1,
     retainedFromMessageId: null, textPartId: "summary-part", text: "summary", createdAt: 3,
-  });
+  };
+  const message = commitManual(db, request);
   assert.equal(message.id, "summary");
   const input = { workspaceId: "ws-a", sessionId: "s-a", runId: "manual-run", messageId: "summary" };
-  assert.equal(hasCommittedCompactionArtifact(db, input), true);
-  assert.equal(hasCommittedCompactionArtifact(db, { ...input, runId: "another-run" }), false);
+  assert.equal(confirmCompactionCommit(db, input), "committed");
+  assert.equal(confirmCompactionCommit(db, { ...input, runId: "another-run" }), "not_committed");
   appendMessage(db, { id: "next", workspaceId: "ws-a", sessionId: "s-a", expectedHeadMessageId: "summary", expectedRevision: 2, type: "system", status: "completed", parts: [], createdAt: 4 });
-  assert.equal(hasCommittedCompactionArtifact(db, input), true);
+  assert.equal(confirmCompactionCommit(db, input), "committed");
   assert.deepEqual(convergeRunTerminal(db, { workspaceId: "ws-a", sessionId: "s-a", runId: "manual-run", updatedAt: 5 }), { kind: "transitioned", finalStatus: "completed" });
-  assert.equal(hasCommittedCompactionArtifact(db, input), true);
+  assert.equal(confirmCompactionCommit(db, input), "committed");
+  assert.equal(commitManual(db, request).id, message.id);
   db.close();
 });
 
@@ -228,7 +251,7 @@ test("cancel adopts a manual compaction intent already atomically committed", ()
   createMessageRunRecord(db, { runId: "manual-run", workspaceId: "ws-a", sessionId: "s-a", triggerMessageId: null, agentId: "agent", providerId: "provider", modelId: "model", runKind: "manual_compaction", status: "running", createdAt: 1 });
   db.prepare("update session_run_state set status='running',active_run_id='manual-run' where workspace_id='ws-a' and session_id='s-a'").run();
   appendMessage(db, { id: "start", workspaceId: "ws-a", sessionId: "s-a", expectedHeadMessageId: null, expectedRevision: 0, type: "user", status: "completed", parts: [], createdAt: 2 });
-  commitCompactionWithTerminalIntent(db, { id: "summary", workspaceId: "ws-a", sessionId: "s-a", runId: "manual-run", expectedHeadMessageId: "start", expectedRevision: 1, retainedFromMessageId: null, textPartId: "part", text: "brief", createdAt: 3 });
+  commitManual(db, { id: "summary", workspaceId: "ws-a", sessionId: "s-a", runId: "manual-run", expectedHeadMessageId: "start", expectedRevision: 1, retainedFromMessageId: null, textPartId: "part", text: "brief", createdAt: 3 });
   const persistence = new SqliteRunLifecyclePersistence(db);
   const result = persistence.cancelSessions({ workspaceId: "ws-a", rootSessionId: "s-a", updatedAt: 4, listActiveChildSessionIds: () => [] });
   assert.deepEqual(result.cancelledRunIds, []);
@@ -236,7 +259,7 @@ test("cancel adopts a manual compaction intent already atomically committed", ()
   for (const intent of result.terminalIntents) persistence.convergeRunTerminal({ ...intent, updatedAt: 4 });
   assert.equal(getRunRecord(db, "manual-run")?.status, "completed");
   assert.equal(getRunRecord(db, "manual-run")?.terminalResultCode, "compaction_completed");
-  assert.equal(hasCommittedCompactionArtifact(db, { workspaceId: "ws-a", sessionId: "s-a", runId: "manual-run", messageId: "summary" }), true);
+  assert.equal(confirmCompactionCommit(db, { workspaceId: "ws-a", sessionId: "s-a", runId: "manual-run", messageId: "summary" }), "committed");
   db.close();
 });
 
@@ -251,8 +274,8 @@ test("artifact-only compaction rejects a manual Run before writing any state", (
   appendMessage(db, { id: "start", workspaceId: "ws-a", sessionId: "s-a", expectedHeadMessageId: null, expectedRevision: 0, type: "user", status: "completed", parts: [], createdAt: 2 });
   const before = getMessageSession(db, "ws-a", "s-a")!;
 
-  assert.throws(() => commitCompactionMessageWithRunFence(db, {
-    id: "summary", workspaceId: "ws-a", sessionId: "s-a", runId: "manual-run",
+  assert.throws(() => commitRunCompaction(db, {
+    id: "summary", workspaceId: "ws-a", sessionId: "s-a", runId: "manual-run", manual: false,
     expectedHeadMessageId: "start", expectedRevision: before.revision, retainedFromMessageId: null,
     textPartId: "summary-part", text: "summary", createdAt: 3,
   }), /manual compaction requires an atomic terminal intent/);
@@ -266,23 +289,23 @@ test("artifact-only compaction rejects a manual Run before writing any state", (
 
 test("real SQLite races: cancel fences proactive write, preserves proactive-first artifact, and never overwrites manual completed intent", () => {
   const commit = (db: Database.Database, runId: string, id: string, createdAt: number) =>
-    commitCompactionMessageWithRunFence(db, {
+    commitFromUserCutoff(db, {
       id, workspaceId: "ws-a", sessionId: "s-a", runId, expectedHeadMessageId: "start", expectedRevision: 1,
-      retainedFromMessageId: null, textPartId: `${id}-part`, text: "summary", createdAt,
+      textPartId: `${id}-part`, text: "summary", createdAt,
     });
 
   // Cancel first: the fence rejects a subsequently attempted proactive artifact.
   const cancelFirst = createDb(); session(cancelFirst); activate(cancelFirst);
-  appendMessage(cancelFirst, { id: "start", workspaceId: "ws-a", sessionId: "s-a", expectedHeadMessageId: null, expectedRevision: 0, type: "user", status: "completed", parts: [], createdAt: 2 });
+  appendMessage(cancelFirst, { id: "start", workspaceId: "ws-a", sessionId: "s-a", expectedHeadMessageId: null, expectedRevision: 0, type: "user", status: "completed", parts: [{ id: "anchor-text", position: 0, type: "text", text: "anchor" }], createdAt: 2 });
   assert.equal(persistRunTerminalIntent(cancelFirst, { workspaceId: "ws-a", sessionId: "s-a", runId: "run-a", status: "cancelled", code: "run_cancelled", detail: null, updatedAt: 3 }), "updated");
   assert.deepEqual(convergeRunTerminal(cancelFirst, { workspaceId: "ws-a", sessionId: "s-a", runId: "run-a", updatedAt: 3 }), { kind: "transitioned", finalStatus: "cancelled" });
-  assert.equal(commit(cancelFirst, "run-a", "late-summary", 4), null);
+  assert.throws(() => commit(cancelFirst, "run-a", "late-summary", 4), rejected("run_fence_lost"));
   assert.equal(getMessage(cancelFirst, "late-summary"), null);
   cancelFirst.close();
 
   // Proactive write first: later cancel wins the Run but leaves the committed artifact intact.
   const commitFirst = createDb(); session(commitFirst); activate(commitFirst);
-  appendMessage(commitFirst, { id: "start", workspaceId: "ws-a", sessionId: "s-a", expectedHeadMessageId: null, expectedRevision: 0, type: "user", status: "completed", parts: [], createdAt: 2 });
+  appendMessage(commitFirst, { id: "start", workspaceId: "ws-a", sessionId: "s-a", expectedHeadMessageId: null, expectedRevision: 0, type: "user", status: "completed", parts: [{ id: "anchor-text", position: 0, type: "text", text: "anchor" }], createdAt: 2 });
   const committed = commit(commitFirst, "run-a", "summary", 3);
   assert.equal(committed?.id, "summary");
   assert.equal(persistRunTerminalIntent(commitFirst, { workspaceId: "ws-a", sessionId: "s-a", runId: "run-a", status: "cancelled", code: "run_cancelled", detail: null, updatedAt: 4 }), "updated");
@@ -295,8 +318,8 @@ test("real SQLite races: cancel fences proactive write, preserves proactive-firs
   const manualFirst = createDb(); session(manualFirst);
   createMessageRunRecord(manualFirst, { runId: "manual-run", workspaceId: "ws-a", sessionId: "s-a", triggerMessageId: null, agentId: "agent", providerId: "provider", modelId: "model", runKind: "manual_compaction", status: "running", createdAt: 1 });
   manualFirst.prepare("update session_run_state set status='running',active_run_id='manual-run' where workspace_id='ws-a' and session_id='s-a'").run();
-  appendMessage(manualFirst, { id: "start", workspaceId: "ws-a", sessionId: "s-a", expectedHeadMessageId: null, expectedRevision: 0, type: "user", status: "completed", parts: [], createdAt: 2 });
-  commitCompactionWithTerminalIntent(manualFirst, { id: "manual-summary", workspaceId: "ws-a", sessionId: "s-a", runId: "manual-run", expectedHeadMessageId: "start", expectedRevision: 1, retainedFromMessageId: null, textPartId: "manual-summary-part", text: "summary", createdAt: 3 });
+  appendMessage(manualFirst, { id: "start", workspaceId: "ws-a", sessionId: "s-a", expectedHeadMessageId: null, expectedRevision: 0, type: "user", status: "completed", parts: [{ id: "anchor-text", position: 0, type: "text", text: "anchor" }], createdAt: 2 });
+  commitManual(manualFirst, { id: "manual-summary", workspaceId: "ws-a", sessionId: "s-a", runId: "manual-run", expectedHeadMessageId: "start", expectedRevision: 1, retainedFromMessageId: null, textPartId: "manual-summary-part", text: "summary", createdAt: 3 });
   assert.throws(() => persistRunTerminalIntent(manualFirst, { workspaceId: "ws-a", sessionId: "s-a", runId: "manual-run", status: "cancelled", code: "run_cancelled", detail: null, updatedAt: 4 }), /conflicts/);
   assert.deepEqual(getPersistedRunTerminalIntent(manualFirst, { workspaceId: "ws-a", sessionId: "s-a", runId: "manual-run" }), { status: "completed", code: "compaction_completed", detail: null });
   manualFirst.close();
@@ -368,7 +391,7 @@ test("Compaction skeleton fences idle or stale session state before any write", 
     createMessageRunRecord(db, { runId: "other-run", workspaceId: "ws-a", sessionId: "s-a", triggerMessageId: null, agentId: "agent", providerId: "provider", modelId: "model", status: "running", createdAt: 1 });
     db.prepare("update session_run_state set status=?,active_run_id=? where workspace_id='ws-a' and session_id='s-a'").run(status, activeRunId);
     appendMessage(db, { id: "user", workspaceId: "ws-a", sessionId: "s-a", expectedHeadMessageId: null, expectedRevision: 0, type: "user", status: "completed", parts: [], createdAt: 2 });
-    assert.throws(() => commitCompactionWithTerminalIntent(db, {
+    assert.throws(() => commitManual(db, {
       workspaceId: "ws-a", sessionId: "s-a", runId: "compaction-run", id: "compaction", textPartId: "text",
       expectedHeadMessageId: "user", expectedRevision: 1, text: "summary", retainedFromMessageId: null, createdAt: 3,
     }), /not eligible/);
@@ -695,12 +718,11 @@ test("fenced compaction rejects stale Run without mutating the Message graph", (
   db.prepare("update session_run_state set last_response_total_tokens=32000 where workspace_id='ws-a' and session_id='s-a'").run();
   db.prepare("update session_run_state set status='idle',active_run_id=null where workspace_id='ws-a' and session_id='s-a'").run();
 
-  const result = commitCompactionMessageWithRunFence(db, {
+  assert.throws(() => commitFromUserCutoff(db, {
     id: "c", workspaceId: "ws-a", sessionId: "s-a", runId: "run-a",
     expectedHeadMessageId: "u", expectedRevision: 1, textPartId: "cp", text: "summary", createdAt: 3
-  });
+  }), rejected("run_fence_lost"));
 
-  assert.equal(result, null);
   assert.equal(getMessage(db, "c"), null);
   assert.deepEqual(getMessageSession(db, "ws-a", "s-a") && {
     headMessageId: getMessageSession(db, "ws-a", "s-a")!.headMessageId,
@@ -1117,31 +1139,31 @@ test("failure recovery fences the active Run and atomically settles streaming Me
 test("Compaction fenced commit 对同一不可变请求精确重放，差异请求 fail closed", () => {
   const db = createDb();
   session(db); activate(db);
-  const user = appendMessage(db, { id: "u-replay", workspaceId: "ws-a", sessionId: "s-a", expectedHeadMessageId: null, expectedRevision: 0, type: "user", status: "completed", parts: [], createdAt: 2 });
+  const user = appendMessage(db, { id: "u-replay", workspaceId: "ws-a", sessionId: "s-a", expectedHeadMessageId: null, expectedRevision: 0, type: "user", status: "completed", parts: [{ id: "anchor-text", position: 0, type: "text", text: "anchor" }], createdAt: 2 });
   const current = getMessageSession(db, "ws-a", "s-a")!;
   assert.equal(getMessageRunState(db, "ws-a", "s-a")!.activeRunId, "run-a");
   const request = { id: "c-replay", workspaceId: "ws-a", sessionId: "s-a", runId: "run-a", expectedHeadMessageId: "u-replay", expectedRevision: current.revision, textPartId: "cp-replay", text: "summary", createdAt: 3 };
   db.prepare("update session_run_state set last_response_total_tokens=100 where workspace_id='ws-a' and session_id='s-a'").run();
-  assert.equal(commitCompactionMessageWithRunFence(db, request)?.id, "c-replay");
+  assert.equal(commitFromUserCutoff(db, request).id, "c-replay");
   assert.equal(getMessageRunState(db, "ws-a", "s-a")?.lastResponseTotalTokens, null);
   db.prepare("update session_run_state set last_response_total_tokens=25 where workspace_id='ws-a' and session_id='s-a'").run();
-  assert.equal(commitCompactionMessageWithRunFence(db, request)?.id, "c-replay");
+  assert.equal(commitFromUserCutoff(db, request).id, "c-replay");
   assert.equal(getMessageRunState(db, "ws-a", "s-a")?.lastResponseTotalTokens, 25);
-  assert.equal(commitCompactionMessageWithRunFence(db, { ...request, text: "different" }), null);
+  assert.throws(() => commitFromUserCutoff(db, { ...request, text: "different" }), rejected("replay_conflict"));
   assert.equal(getMessageRunState(db, "ws-a", "s-a")?.lastResponseTotalTokens, 25);
   db.prepare(`insert into agent_message (id, workspace_id, previous_message_id, replaces_message_id, depth, type, status, origin_session_id, origin_run_id, updated_revision, created_at, updated_at)
     values ('other-message', 'ws-a', null, null, 0, 'runtime', 'completed', 's-a', null, 0, 3, 3)`).run();
   db.prepare(`insert into agent_message_part (id, message_id, position, type, text, updated_revision, created_at, updated_at)
     values ('other-part', 'other-message', 0, 'text', 'summary', 0, 3, 3)`).run();
-  assert.equal(commitCompactionMessageWithRunFence(db, { ...request, textPartId: "other-part" }), null);
+  assert.throws(() => commitFromUserCutoff(db, { ...request, textPartId: "other-part" }), rejected("replay_conflict"));
 
   db.prepare(`insert into agent_message_part (id, message_id, position, type, text, updated_revision, created_at, updated_at)
     values ('extra-part', 'c-replay', 1, 'reasoning', 'extra', 0, 3, 3)`).run();
-  assert.equal(commitCompactionMessageWithRunFence(db, request), null);
+  assert.throws(() => commitFromUserCutoff(db, request), rejected("replay_conflict"));
   db.prepare("delete from agent_message_part where id = 'extra-part'").run();
 
   db.prepare("update agent_message set replaces_message_id = 'u-replay' where id = 'c-replay'").run();
-  assert.equal(commitCompactionMessageWithRunFence(db, request), null);
+  assert.throws(() => commitFromUserCutoff(db, request), rejected("replay_conflict"));
   assert.equal((db.prepare("select count(*) as count from agent_message where type = 'compaction'").get() as { count: number }).count, 1);
 });
 
@@ -1257,7 +1279,7 @@ test("Compaction skeleton atomically writes strict compaction, Session pointers 
   appendMessage(db, { id: "compaction-user", workspaceId: "ws-a", sessionId: "s-a", expectedHeadMessageId: null, expectedRevision: 0, type: "user", status: "completed", parts: [{ id: "compaction-user-text", position: 0, type: "text", text: "keep" }], createdAt: 2 });
   const notice = { workspaceId: "ws-a", sessionId: "s-a", runId: "compaction-run", runNoticeText: "compaction retry", compactionExpectedRevision: 1, retryCount: 2, nextRetryAt: 30, updatedAt: 2 };
   assert.equal(updateMessageRunNotice(db, notice), "updated");
-  const message = commitCompactionWithTerminalIntent(db, {
+  const message = commitManual(db, {
     workspaceId: "ws-a", sessionId: "s-a", runId: "compaction-run", id: "compaction", textPartId: "compaction-text",
     expectedHeadMessageId: "compaction-user", expectedRevision: 1, text: "summary", retainedFromMessageId: "compaction-user", createdAt: 3, primaryProfile: primaryProfile(),
   });
@@ -1269,11 +1291,11 @@ test("Compaction skeleton atomically writes strict compaction, Session pointers 
   assert.deepEqual({ text: getMessageRunState(db, "ws-a", "s-a")!.runNoticeText, count: getMessageRunState(db, "ws-a", "s-a")!.retryCount, next: getMessageRunState(db, "ws-a", "s-a")!.nextRetryAt }, { text: "", count: 0, next: null });
   assert.equal(updateMessageRunNotice(db, { ...notice, updatedAt: 5 }), "updated");
   assert.equal(getMessageRunState(db, "ws-a", "s-a")!.runNoticeText, "");
-  assert.equal(commitCompactionWithTerminalIntent(db, {
+  assert.equal(commitManual(db, {
     workspaceId: "ws-a", sessionId: "s-a", runId: "compaction-run", id: "compaction", textPartId: "compaction-text",
     expectedHeadMessageId: "compaction-user", expectedRevision: 1, text: "summary", retainedFromMessageId: "compaction-user", createdAt: 3, primaryProfile: primaryProfile(),
   }).id, "compaction");
-  assert.throws(() => commitCompactionWithTerminalIntent(db, {
+  assert.throws(() => commitManual(db, {
     workspaceId: "ws-a", sessionId: "s-a", runId: "compaction-run", id: "compaction", textPartId: "compaction-text",
     expectedHeadMessageId: "compaction-user", expectedRevision: 1, text: "different", retainedFromMessageId: "compaction-user", createdAt: 3,
   }), /replay conflicts/);
@@ -1298,7 +1320,7 @@ test("Compaction skeleton accepts a whole Assistant ToolCall block as a retained
     workspaceId: "ws-a", sessionId: "s-a", runId: "compaction-run", executionId: "tool-execution", status: "failed", error: "expected", completedAt: 6, updatedAt: 6,
   }), "updated");
   const head = getMessageSession(db, "ws-a", "s-a")!;
-  const message = commitCompactionWithTerminalIntent(db, {
+  const message = commitManual(db, {
     workspaceId: "ws-a", sessionId: "s-a", runId: "compaction-run", id: "compaction", textPartId: "compaction-text",
     expectedHeadMessageId: head.headMessageId, expectedRevision: head.revision, text: "summary", retainedFromMessageId: "tool-assistant", createdAt: 7, primaryProfile: primaryProfile(),
   });
@@ -1312,7 +1334,7 @@ test("Compaction retained anchor rejects a profile that does not match the persi
   db.prepare("update session_run_state set status='running',active_run_id='compaction-run' where workspace_id='ws-a' and session_id='s-a'").run();
   appendMessage(db, { id: "anchor", workspaceId: "ws-a", sessionId: "s-a", expectedHeadMessageId: null, expectedRevision: 0, type: "user", status: "completed", parts: [{ id: "text", position: 0, type: "text", text: "keep" }], createdAt: 2 });
   const before = getMessageSession(db, "ws-a", "s-a")!;
-  assert.throws(() => commitCompactionWithTerminalIntent(db, {
+  assert.throws(() => commitManual(db, {
     workspaceId: "ws-a", sessionId: "s-a", runId: "compaction-run", id: "compaction", textPartId: "compaction-text",
     expectedHeadMessageId: "anchor", expectedRevision: 1, text: "summary", retainedFromMessageId: "anchor", createdAt: 3, primaryProfile: primaryProfile("other-model"),
   }), /does not match the retained compaction run/);
@@ -1347,7 +1369,7 @@ test("Compaction retained anchor requires a non-empty Primary projection and pre
     db.prepare("update session_run_state set status='running',active_run_id='compaction-run' where workspace_id='ws-a' and session_id='s-a'").run();
     const beforeSession = getMessageSession(db, "ws-a", "s-a")!;
     const beforeRun = getRunRecord(db, "compaction-run")!;
-    assert.throws(() => commitCompactionWithTerminalIntent(db, {
+    assert.throws(() => commitManual(db, {
       workspaceId: "ws-a", sessionId: "s-a", runId: "compaction-run", id: "compaction", textPartId: "compaction-text",
       expectedHeadMessageId: "anchor", expectedRevision: 1, text: "summary", retainedFromMessageId: "anchor", createdAt: 4, primaryProfile: primaryProfile(),
     }), /no visible primary projection/, kind);
@@ -1368,7 +1390,7 @@ test("Compaction retained anchor accepts a compatible official OpenAI Responses 
   db.prepare("update agent_message_part set provider_replay_json=? where id='reason'").run(JSON.stringify(replay({ type: "reasoning", itemId: "reason", encryptedContent: "private" })));
   createMessageRunRecord(db, { runId: "compaction-run", workspaceId: "ws-a", sessionId: "s-a", triggerMessageId: null, agentId: "agent", providerId: "provider", modelId: "model", runKind: "manual_compaction", status: "running", createdAt: 3 });
   db.prepare("update session_run_state set status='running',active_run_id='compaction-run' where workspace_id='ws-a' and session_id='s-a'").run();
-  const message = commitCompactionWithTerminalIntent(db, {
+  const message = commitManual(db, {
     workspaceId: "ws-a", sessionId: "s-a", runId: "compaction-run", id: "compaction", textPartId: "compaction-text",
     expectedHeadMessageId: "anchor", expectedRevision: 1, text: "summary", retainedFromMessageId: "anchor", createdAt: 4, primaryProfile: primaryProfile("model", "gpt-5"),
   });
@@ -1382,7 +1404,7 @@ test("Compaction skeleton rejects an unreachable retained anchor without mutatin
   db.prepare("update session_run_state set status='running',active_run_id='compaction-run' where workspace_id='ws-a' and session_id='s-a'").run();
   appendMessage(db, { id: "user", workspaceId: "ws-a", sessionId: "s-a", expectedHeadMessageId: null, expectedRevision: 0, type: "user", status: "completed", parts: [], createdAt: 2 });
   const before = getMessageSession(db, "ws-a", "s-a")!;
-  assert.throws(() => commitCompactionWithTerminalIntent(db, {
+  assert.throws(() => commitManual(db, {
     workspaceId: "ws-a", sessionId: "s-a", runId: "compaction-run", id: "compaction", textPartId: "compaction-text",
     expectedHeadMessageId: "user", expectedRevision: 1, text: "summary", retainedFromMessageId: "missing", createdAt: 3, primaryProfile: primaryProfile(),
   }), /retained anchor/);
@@ -1408,10 +1430,10 @@ test("Compaction skeleton rejects missing, queued, and running ToolCall executio
         values ('tool-execution','tool-call','s-a','compaction-run',?,0,2,4,4)`).run(status);
     }
     const before = getMessageSession(db, "ws-a", "s-a")!;
-    assert.throws(() => commitCompactionWithTerminalIntent(db, {
+    assert.throws(() => commitManual(db, {
       workspaceId: "ws-a", sessionId: "s-a", runId: "compaction-run", id: "compaction", textPartId: "compaction-text",
       expectedHeadMessageId: "tool-assistant", expectedRevision: 2, text: "summary", retainedFromMessageId: "tool-assistant", createdAt: 5, primaryProfile: primaryProfile(),
-    }), /exactly one execution|non-terminal/, status ?? "missing");
+    }), rejected("unsafe_boundary"), status ?? "missing");
     assert.equal(getMessage(db, "compaction"), null, status ?? "missing");
     assert.deepEqual(getMessageSession(db, "ws-a", "s-a"), before, status ?? "missing");
     assert.equal(getPersistedRunTerminalIntent(db, { workspaceId: "ws-a", sessionId: "s-a", runId: "compaction-run" }), null, status ?? "missing");
@@ -1430,7 +1452,7 @@ test("Compaction skeleton rejects a physically reachable original replaced by th
   createMessageRunRecord(db, { runId: "compaction-run", workspaceId: "ws-a", sessionId: "s-a", triggerMessageId: null, agentId: "agent", providerId: "provider", modelId: "model", runKind: "manual_compaction", status: "running", createdAt: 5 });
   db.prepare("update session_run_state set status='running',active_run_id='compaction-run' where workspace_id='ws-a' and session_id='s-a'").run();
   const before = getMessageSession(db, "ws-a", "s-a")!;
-  assert.throws(() => commitCompactionWithTerminalIntent(db, {
+  assert.throws(() => commitManual(db, {
     workspaceId: "ws-a", sessionId: "s-a", runId: "compaction-run", id: "compaction", textPartId: "compaction-text",
     expectedHeadMessageId: "after-summary", expectedRevision: 3, text: "summary", retainedFromMessageId: "old", createdAt: 6, primaryProfile: primaryProfile(),
   }), /effective original block/);
@@ -1452,7 +1474,7 @@ test("Compaction skeleton rejects runtime, failed, and compaction anchor types w
     createMessageRunRecord(db, { runId: "compaction-run", workspaceId: "ws-a", sessionId: "s-a", triggerMessageId: null, agentId: "agent", providerId: "provider", modelId: "model", runKind: "manual_compaction", status: "running", createdAt: 4 });
     db.prepare("update session_run_state set status='running',active_run_id='compaction-run' where workspace_id='ws-a' and session_id='s-a'").run();
     const before = getMessageSession(db, "ws-a", "s-a")!;
-    assert.throws(() => commitCompactionWithTerminalIntent(db, {
+    assert.throws(() => commitManual(db, {
       workspaceId: "ws-a", sessionId: "s-a", runId: "compaction-run", id: "compaction", textPartId: "compaction-text",
       expectedHeadMessageId: "anchor", expectedRevision: 2, text: "summary", retainedFromMessageId: "anchor", createdAt: 5, primaryProfile: primaryProfile(),
     }), /effective original block/, anchorType);
@@ -1468,7 +1490,7 @@ test("Compaction skeleton rejects an invalid Run without writing a partial Messa
   createMessageRunRecord(db, { runId: "compaction-run", workspaceId: "ws-a", sessionId: "s-a", triggerMessageId: null, agentId: "agent", providerId: "provider", modelId: "model", runKind: "user", status: "running", createdAt: 1 });
   db.prepare("update session_run_state set status='running',active_run_id='compaction-run' where workspace_id='ws-a' and session_id='s-a'").run();
   appendMessage(db, { id: "compaction-user", workspaceId: "ws-a", sessionId: "s-a", expectedHeadMessageId: null, expectedRevision: 0, type: "user", status: "completed", parts: [], createdAt: 2 });
-  assert.throws(() => commitCompactionWithTerminalIntent(db, {
+  assert.throws(() => commitManual(db, {
     workspaceId: "ws-a", sessionId: "s-a", runId: "compaction-run", id: "compaction", textPartId: "compaction-text",
     expectedHeadMessageId: "compaction-user", expectedRevision: 1, text: "summary", retainedFromMessageId: null, createdAt: 3,
   }), /not eligible/);
@@ -1687,4 +1709,322 @@ test("non-model failure during retry does not preserve an earlier retry response
     assert.equal(getMessageRunState(db, "ws-a", "s-a")!.modelRequestError, null);
     assert.equal(getMessageRunState(db, "ws-a", "s-a")!.runNoticeText, "");
   } finally { db.close(); }
+});
+
+const compactionScope = { workspaceId: "ws-a", sessionId: "s-a", runId: "run-a" };
+function frozenCandidateFixture({ db = createDb(), manual = false } = {}) {
+  session(db);
+  const appendUser = (id: string) => {
+    const current = getMessageSession(db, "ws-a", "s-a")!;
+    appendMessage(db, { ...compactionScope, id, expectedHeadMessageId: current.headMessageId, expectedRevision: current.revision,
+      type: "user", status: "completed", parts: [{ id: `${id}-text`, position: 0, type: "text", text: id }], createdAt: 2 + current.revision });
+  };
+  appendUser("anchor");
+  activate(db, "s-a", "ws-a", "run-a", manual ? "manual_compaction" : undefined);
+  const profile = primaryProfile("model", " actual-model ");
+  const resolver = new ModelContextResolver(db);
+  const source = resolver.resolveForCompaction({ ...compactionScope, expected: { headMessageId: "anchor", sessionRevision: 1 } });
+  assert.ok(!("outcome" in source));
+  const request = {
+    ...compactionScope, id: "summary", textPartId: "summary-text", text: "摘要", createdAt: 20, manual,
+    expectedHeadMessageId: source.headMessageId, expectedRevision: source.sessionRevision, retainedFromMessageId: "anchor",
+    candidate: { cutoffMessageId: "anchor", contextRootMessageId: source.contextRootMessageId, historyEpoch: source.historyEpoch,
+      projectionIdentity: primaryProjectionIdentity(profile) },
+  };
+  return { db, resolver, appendUser, request, profile };
+}
+
+function rejected(reason: CompactionCommitRejectedError["reason"]) {
+  return (error: unknown) => error instanceof CompactionCommitRejectedError && error.reason === reason;
+}
+
+for (const runKind of ["user", "manual_compaction"] as const) {
+  test(`new ${runKind} compaction rejects an active Assistant before its first Part`, t => {
+    const { db, request } = frozenCandidateFixture({ manual: runKind === "manual_compaction" });
+    t.after(() => db.close());
+    const { candidate: _candidate, ...legacy } = request;
+    const unchanged = (write: typeof legacy, reason: "invalid_candidate" | "unsafe_boundary") => {
+      const before = getMessageSession(db, "ws-a", "s-a");
+      const epoch = db.prepare("select history_epoch from agent_session where id='s-a'").pluck().get();
+      const run = getRunRecord(db, compactionScope.runId);
+      const state = getMessageRunState(db, "ws-a", "s-a");
+      assert.throws(() => commitRunCompaction(db, { ...write, retainedFromMessageId: null }), rejected(reason));
+      assert.deepEqual(getMessageSession(db, "ws-a", "s-a"), before);
+      assert.equal(db.prepare("select history_epoch from agent_session where id='s-a'").pluck().get(), epoch);
+      assert.deepEqual(getRunRecord(db, compactionScope.runId), run);
+      assert.deepEqual(getMessageRunState(db, "ws-a", "s-a"), state);
+      assert.equal(getMessage(db, write.id), null);
+      assert.equal(db.prepare("select 1 from agent_message_part where id=?").get(write.textPartId), undefined);
+      assert.equal(db.prepare("select 1 from agent_text_part_fts_map where part_id=?").get(write.textPartId), undefined);
+    };
+    if (runKind === "user") unchanged(legacy, "invalid_candidate");
+    appendStreamingAssistant(db, { ...compactionScope, id: "stream", expectedHeadMessageId: "anchor", expectedRevision: 1, createdAt: 3 });
+    assert.deepEqual(getMessage(db, "stream")?.parts, []);
+    unchanged({ ...legacy, expectedHeadMessageId: "stream", expectedRevision: 2 }, "unsafe_boundary");
+
+    if (runKind === "manual_compaction") {
+      flushStreamingParts(db, { ...compactionScope, messageId: "stream", parts: [{ id: "call", position: 0, type: "tool_call", toolName: "demo", input: {} }], updatedAt: 4 });
+      completeAssistantWithExecutions(db, { ...compactionScope, messageId: "stream", executions: [{ id: "exec", callPartId: "call", originSessionId: "s-a", originRunId: "run-a", status: "queued" }], updatedAt: 5 });
+      const head = getMessageSession(db, "ws-a", "s-a")!;
+      assert.equal(getMessageRunState(db, "ws-a", "s-a")!.activeAssistantMessageId, null);
+      unchanged({ ...legacy, expectedHeadMessageId: head.headMessageId, expectedRevision: head.revision }, "unsafe_boundary");
+    }
+  });
+}
+
+test("generic terminal intent cannot choose compaction success, but an atomic manual result can replay and converge", t => {
+  const { db, request } = frozenCandidateFixture({ manual: true });
+  t.after(() => db.close());
+  const intent = { ...compactionScope, status: "completed", code: "compaction_completed", detail: null, updatedAt: 21 } as const;
+  const before = getRunRecord(db, compactionScope.runId);
+  assert.throws(() => persistRunTerminalIntent(db, intent), /atomic summary commit/);
+  assert.throws(() => convergeRunTerminal(db, intent), /terminal intent is not persisted/);
+  assert.deepEqual(getRunRecord(db, compactionScope.runId), before);
+  assert.equal(getPersistedRunTerminalIntent(db, compactionScope), null);
+  assert.equal(getMessage(db, request.id), null);
+
+  assert.throws(() => createMessageRunRecord(db, { ...compactionScope, runId: "synthetic-completed",
+    runKind: "manual_compaction", status: "completed", triggerMessageId: null,
+    agentId: "agent", providerId: "provider", modelId: "model", createdAt: 21,
+  }), /atomic summary commit/);
+  assert.equal(getRunRecord(db, "synthetic-completed"), null);
+
+  const { candidate: _candidate, ...legacy } = request;
+  const write = { ...legacy, retainedFromMessageId: null };
+  const summary = commitRunCompaction(db, write);
+  assert.equal(persistRunTerminalIntent(db, intent), "already_persisted");
+  assert.deepEqual(convergeRunTerminal(db, intent), { kind: "transitioned", finalStatus: "completed" });
+  assert.deepEqual(commitRunCompaction(db, write), summary);
+  assert.equal(getRunRecord(db, compactionScope.runId)?.terminalResultCode, "compaction_completed");
+});
+
+test("frozen cutoff survives append; current CAS, archive index and exact replay use the original write identity", t => {
+  const { db, resolver, appendUser, request, profile } = frozenCandidateFixture();
+  t.after(() => db.close());
+  const scope = { ...compactionScope, messageId: request.id };
+  assert.equal(confirmCompactionCommit(db, scope), "not_committed");
+  assert.equal(request.candidate.historyEpoch, 0);
+  appendUser("new-user");
+  assert.deepEqual(resolver.resolveForCompaction({ ...compactionScope, expected: { headMessageId: "anchor", sessionRevision: 1 } }), { outcome: "stale" });
+  assert.throws(() => commitRunCompaction(db, request, () => profile), AgentMessageConflictError);
+  const latest = { ...request, expectedHeadMessageId: "new-user", expectedRevision: 2 };
+  assert.throws(() => commitRunCompaction(db, { ...latest, candidate: { ...latest.candidate, cutoffMessageId: "missing" } }, () => profile), rejected("invalid_candidate"));
+  assert.throws(() => commitRunCompaction(db, { ...latest, retainedFromMessageId: "new-user" }, () => profile), rejected("invalid_candidate"));
+  assert.throws(() => commitRunCompaction(db, { ...latest, retainedFromMessageId: null }, () => profile), rejected("invalid_candidate"));
+  const summary = commitRunCompaction(db, latest, () => profile);
+  assert.equal(summary.previousMessageId, "new-user");
+  assert.equal(summary.retainedFromMessageId, "anchor");
+  assert.equal(getMessage(db, "new-user")?.previousMessageId, "anchor");
+  assert.ok(db.prepare("select 1 from agent_text_part_fts_map where part_id=?").get("summary-text"));
+  const publicSession = getMessageSession(db, "ws-a", "s-a")!;
+  assert.equal(publicSession.headMessageId, request.id);
+  assert.equal(publicSession.contextRootMessageId, request.id);
+  assert.equal(Object.hasOwn(publicSession, "historyEpoch"), false);
+  assert.equal(resolver.resolve(compactionScope).historyEpoch, 1);
+  assert.deepEqual(resolver.resolve(compactionScope).blocks.map((block) => block.sourceMessageId), ["summary", "anchor", "new-user"]);
+  appendUser("after-summary");
+  assert.equal(commitRunCompaction(db, latest, () => { throw new Error("a replay must not resolve the current profile"); }).id, summary.id);
+  assert.throws(() => commitRunCompaction(db, { ...latest, expectedRevision: 3 }, () => profile), rejected("replay_conflict"));
+  assert.throws(() => commitRunCompaction(db, { ...latest, text: "different" }, () => profile), rejected("replay_conflict"));
+  assert.equal(confirmCompactionCommit(db, scope), "committed");
+  assert.equal(resolver.resolve(compactionScope).historyEpoch, 1);
+  assert.equal(getMessageSession(db, "ws-a", "s-a")?.headMessageId, "after-summary");
+});
+
+test("projection identity rejects model or adapter changes before a valid User anchor can authorize a new write", t => {
+  const { db, profile, request } = frozenCandidateFixture();
+  t.after(() => db.close());
+  assert.throws(() => commitRunCompaction(db, request, () => primaryProfile("model", "other")), rejected("projection_identity_mismatch"));
+  assert.throws(() => commitRunCompaction(db, request, () => ({ ...profile, provider: { ...profile.provider, npm: "@ai-sdk/openai-compatible" } })), rejected("projection_identity_mismatch"));
+  assert.equal(getMessage(db, request.id), null);
+  assert.equal(commitRunCompaction(db, request, () => primaryProfile("model", "actual-model")).id, request.id);
+});
+
+test("failed streaming replace and discard preserve epoch, but head movement and Revert invalidate frozen candidates", t => {
+  const { db, resolver, request, profile, appendUser } = frozenCandidateFixture();
+  t.after(() => db.close());
+  const streaming = { ...compactionScope, id: "attempt", expectedHeadMessageId: "anchor", expectedRevision: 1, createdAt: 5 };
+  appendStreamingAssistant(db, streaming);
+  assert.deepEqual(resolver.resolveForCompaction({ ...compactionScope, expected: { headMessageId: "attempt", sessionRevision: 2 } }), { outcome: "not_closed" });
+  assert.throws(() => commitRunCompaction(db, { ...request, expectedHeadMessageId: "attempt", expectedRevision: 2 }, () => profile), rejected("unsafe_boundary"));
+  replaceStreamingAssistant(db, { ...compactionScope, oldMessageId: "attempt", newMessageId: "replacement", expectedHeadMessageId: "attempt", expectedRevision: 2, runNoticeText: "", retryCount: 0, nextRetryAt: null, createdAt: 6 });
+  discardStreamingAssistant(db, { ...compactionScope, messageId: "replacement", updatedAt: 7 });
+  assert.equal(resolver.resolve(compactionScope).historyEpoch, 0);
+  persistRunTerminalIntent(db, { ...compactionScope, status: "cancelled", code: "run_cancelled", detail: null, updatedAt: 8 });
+  convergeRunTerminal(db, { ...compactionScope, updatedAt: 9 });
+  assert.equal(resolver.resolve({ workspaceId: "ws-a", sessionId: "s-a" }).historyEpoch, 0);
+  appendUser("moved-away");
+  const beforeMove = getMessageSession(db, "ws-a", "s-a")!;
+  moveMessageHead(db, { ...compactionScope, expectedHeadMessageId: beforeMove.headMessageId, expectedRevision: beforeMove.revision, nextHeadMessageId: "anchor", updatedAt: 11 });
+  const moved = getMessageSession(db, "ws-a", "s-a")!;
+  const coordinates = { workspaceId: "ws-a", sessionId: "s-a" };
+  assert.equal(resolver.resolve(coordinates).historyEpoch, 1);
+  moveMessageHead(db, { ...compactionScope, expectedHeadMessageId: moved.headMessageId, expectedRevision: moved.revision, nextHeadMessageId: "anchor", updatedAt: 12 });
+  assert.equal(resolver.resolve(coordinates).historyEpoch, 1);
+  appendUser("reverted");
+  const beforeRevert = getMessageSession(db, "ws-a", "s-a")!;
+  revertBeforeUserMessage(db, { ...compactionScope, expectedHeadMessageId: beforeRevert.headMessageId, expectedRevision: beforeRevert.revision, targetMessageId: "reverted", updatedAt: 14 });
+  assert.equal(resolver.resolve(coordinates).historyEpoch, 2);
+  activate(db, "s-a", "ws-a", "new-run");
+  const current = getMessageSession(db, "ws-a", "s-a")!;
+  assert.throws(() => commitRunCompaction(db, { ...request, runId: "new-run", expectedHeadMessageId: current.headMessageId, expectedRevision: current.revision }, () => profile), rejected("invalid_candidate"));
+  assert.throws(() => commitRunCompaction(db, { ...request, runId: "new-run" }, () => profile), rejected("invalid_candidate"), "stale CAS does not hide an invalidated epoch");
+});
+
+test("frozen replay binds each original candidate field, but not the object key order", t => {
+  const { db, request, profile } = frozenCandidateFixture();
+  t.after(() => db.close());
+  const summary = commitRunCompaction(db, request, () => profile);
+  const { candidate, ...legacy } = request;
+  const { projectionIdentity: identity } = candidate;
+  const noProfile = () => { throw new Error("replay must not resolve profile"); };
+  for (const changed of [
+    { ...candidate, cutoffMessageId: "other-cutoff" },
+    { ...candidate, contextRootMessageId: "other-root" },
+    { ...candidate, historyEpoch: candidate.historyEpoch + 1 },
+    { ...candidate, projectionIdentity: { ...identity, providerId: "other-provider" } },
+    { ...candidate, projectionIdentity: { ...identity, adapter: "anthropic" as const } },
+    { ...candidate, projectionIdentity: { ...identity, modelId: "other-model" } },
+    { ...candidate, projectionIdentity: { ...identity, providerModelId: "other-provider-model" } },
+  ]) {
+    assert.throws(() => commitRunCompaction(db, { ...request, candidate: changed }, noProfile), rejected("replay_conflict"));
+  }
+  assert.throws(() => commitRunCompaction(db, legacy, noProfile), rejected("replay_conflict"));
+  assert.deepEqual(commitRunCompaction(db, { ...legacy, candidate: {
+    projectionIdentity: { providerModelId: identity.providerModelId, modelId: identity.modelId, adapter: identity.adapter, providerId: identity.providerId },
+    historyEpoch: candidate.historyEpoch, contextRootMessageId: candidate.contextRootMessageId, cutoffMessageId: candidate.cutoffMessageId,
+  } }, noProfile), summary);
+  assert.deepEqual(getMessage(db, request.id), summary);
+  assert.doesNotMatch(JSON.stringify(summary), /fingerprint/i);
+});
+
+test("legacy compaction accepts only a legacy replay", t => {
+  const { db, request, profile } = frozenCandidateFixture();
+  t.after(() => db.close());
+  const { candidate: _candidate, ...legacy } = request;
+  const summary = commitRunCompaction(db, request, () => profile);
+  // Simulate a pre-v29 automatic artifact, whose frozen guards were never persisted.
+  db.prepare("update agent_message set compaction_commit_fingerprint=null where id=?").run(request.id);
+  assert.throws(() => commitRunCompaction(db, request, () => profile), rejected("replay_conflict"));
+  assert.deepEqual(commitRunCompaction(db, legacy), summary);
+});
+
+for (const manual of [false, true]) {
+  for (const alreadyCommitted of [false, true]) {
+    test(`durable workspace deletion fences ${manual ? "manual" : "automatic"} compaction without invalidating artifacts (already committed: ${alreadyCommitted})`, t => {
+      const { db, request, profile } = frozenCandidateFixture({ manual });
+      t.after(() => db.close());
+      assert.equal(updateMessageRunNotice(db, { ...compactionScope, runNoticeText: "retrying", retryCount: 2, nextRetryAt: 30,
+        ...(manual ? { compactionExpectedRevision: request.expectedRevision } : { modelRequestError: modelErrorDetail }), updatedAt: 3 }), "updated");
+      const summary = alreadyCommitted ? commitRunCompaction(db, request, () => profile) : null;
+      upsertWorkspaceDeletionIntent(db, { workspaceId: request.workspaceId, dirName: "ws-a", now: 21 });
+      const snapshot = () => ({
+        session: db.prepare("select * from agent_session where id = ?").get(request.sessionId),
+        run: getRunRecord(db, request.runId),
+        foreground: getMessageRunState(db, request.workspaceId, request.sessionId),
+        messages: db.prepare("select * from agent_message order by id").all(),
+        parts: db.prepare("select * from agent_message_part order by id").all(),
+        indexMap: db.prepare("select * from agent_text_part_fts_map order by part_id").all(),
+        indexRows: db.prepare("select rowid,* from agent_archived_text_fts order by rowid").all(),
+      });
+      const before = snapshot();
+      const noProfile = () => { throw new Error("deletion fence and replay must not resolve profile"); };
+      if (summary) {
+        assert.deepEqual(commitRunCompaction(db, request, noProfile), summary);
+      } else {
+        assert.throws(() => commitRunCompaction(db, request, noProfile), rejected("run_fence_lost"));
+        const { candidate: _candidate, ...legacy } = request;
+        assert.throws(() => commitRunCompaction(db, legacy, noProfile), rejected("run_fence_lost"));
+      }
+      assert.equal(confirmCompactionCommit(db, { ...compactionScope, messageId: request.id }), summary ? "committed" : "not_committed");
+      assert.deepEqual(snapshot(), before);
+    });
+  }
+}
+
+test("commit confirmation cannot combine a pre-commit empty read with a post-commit terminal intent in WAL", t => {
+  const dir = mkdtempSync(join(tmpdir(), "awb-compaction-confirm-"));
+  const path = join(dir, "compaction.db");
+  const reader = createDb(path);
+  assert.equal(reader.pragma("journal_mode = WAL", { simple: true }), "wal");
+  const writer = new Database(path);
+  t.after(() => { writer.close(); reader.close(); rmSync(dir, { recursive: true, force: true }); });
+  writer.pragma("foreign_keys = ON");
+  const { request, profile } = frozenCandidateFixture({ db: reader, manual: true });
+  const scope = { ...compactionScope, messageId: request.id };
+  const prepare = reader.prepare.bind(reader);
+  let writes = 0;
+  t.mock.method(reader, "prepare", (sql: string) => {
+    const statement = prepare(sql);
+    if (/from agent_message where id = \?/.test(sql)) {
+      const get = statement.get.bind(statement);
+      t.mock.method(statement, "get", (...args: unknown[]) => {
+        const row = get(...args);
+        if (args[0] === request.id && !row && writes === 0) {
+          writes += 1;
+          commitRunCompaction(writer, request, () => profile);
+          assert.deepEqual(getPersistedRunTerminalIntent(writer, scope), { status: "completed", code: "compaction_completed", detail: null });
+        }
+        return row;
+      });
+    }
+    return statement;
+  });
+  assert.equal(confirmCompactionCommit(reader, scope), "not_committed");
+  assert.equal(writes, 1);
+  assert.equal(confirmCompactionCommit(reader, scope), "committed");
+});
+
+test("Stop, changed active Run and a durable closed write fence are not interchangeable observations", t => {
+  const { db, request, profile } = frozenCandidateFixture();
+  t.after(() => db.close());
+  const identity = { ...compactionScope, messageId: request.id };
+  db.exec(`insert into agent_session_queue_control(workspace_id,session_id,queue_version,next_sequence,updated_at) values ('ws-a','s-a',0,1,4);
+    insert into agent_queue_operation values ('ws-a','s-a','stop','stop','hash','{}',4);
+    insert into agent_session_stop_barrier(workspace_id,root_session_id,operation_id,state,targets_hash,accepted_queue_version,created_at,updated_at)
+      values ('ws-a','s-a','stop','pending','${"a".repeat(64)}',0,4,4);`);
+  assert.throws(() => commitRunCompaction(db, request, () => profile), rejected("run_fence_lost"));
+  assert.equal(confirmCompactionCommit(db, identity), "not_committed");
+  db.prepare("update agent_session_stop_barrier set state='quiescent',resolved_at=6").run();
+  activate(db, "s-a", "ws-a", "new-run");
+  assert.equal(confirmCompactionCommit(db, identity), "not_committed", "a new Run does not prove the old write fence is closed");
+  persistRunTerminalIntent(db, { ...compactionScope, status: "cancelled", code: "run_cancelled", detail: null, updatedAt: 7 });
+  assert.equal(confirmCompactionCommit(db, identity), "closed_without_artifact");
+  assert.equal(confirmCompactionCommit(db, { ...identity, messageId: "anchor" }), "not_committed", "a different artifact with this ID is not a negative proof");
+  assert.equal(confirmCompactionCommit(db, { ...identity, workspaceId: "ws-b" }), "not_committed");
+  assert.throws(() => commitRunCompaction(db, request, () => profile), rejected("run_fence_lost"));
+  assert.equal(getMessage(db, request.id), null);
+});
+
+
+test("an unclosed tool call before the retained anchor blocks freezing and new writes", t => {
+  const db = createDb();
+  t.after(() => db.close());
+  session(db); activate(db);
+  const append = (id: string, type: "assistant" | "user", parts: Parameters<typeof appendMessage>[1]["parts"]) => {
+    const current = getMessageSession(db, "ws-a", "s-a")!;
+    appendMessage(db, { ...compactionScope, originRunId: compactionScope.runId, id, expectedHeadMessageId: current.headMessageId,
+      expectedRevision: current.revision, type, status: "completed", parts, createdAt: 2 + current.revision });
+  };
+  append("tool-assistant", "assistant", [{ id: "call", position: 0, type: "tool_call", toolName: "read", input: {} }]);
+  append("anchor", "user", [{ id: "anchor-text", position: 0, type: "text", text: "retained input" }]);
+  const resolver = new ModelContextResolver(db);
+  const expected = { headMessageId: "anchor", sessionRevision: 2 };
+  const profile = primaryProfile();
+  const request = { ...compactionScope, manual: false, id: "summary", textPartId: "summary-part", text: "summary", createdAt: 7,
+    expectedHeadMessageId: "anchor", expectedRevision: 2, retainedFromMessageId: "anchor",
+    candidate: { cutoffMessageId: "anchor", contextRootMessageId: getMessageSession(db, "ws-a", "s-a")!.contextRootMessageId,
+      historyEpoch: 0, projectionIdentity: primaryProjectionIdentity(profile) } };
+  const assertBlocked = () => {
+    assert.deepEqual(resolver.resolveForCompaction({ ...compactionScope, expected }), { outcome: "not_closed" });
+    assert.throws(() => commitRunCompaction(db, request, () => profile), rejected("unsafe_boundary"));
+    assert.equal(getMessage(db, request.id), null);
+  };
+  assertBlocked();
+  db.exec(`insert into agent_tool_execution(id,call_part_id,origin_session_id,origin_run_id,status,updated_revision,created_at,updated_at)
+    values('execution','call','s-a','run-a','running',2,4,4);`);
+  assertBlocked();
+  db.exec("update agent_tool_execution set status='completed',completed_at=5 where id='execution'");
+  assert.ok(!("outcome" in resolver.resolveForCompaction({ ...compactionScope, expected })));
+  assert.equal(commitRunCompaction(db, request, () => profile).id, request.id);
 });

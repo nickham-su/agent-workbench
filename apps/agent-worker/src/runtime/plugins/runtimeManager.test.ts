@@ -41,6 +41,7 @@ function createContext() {
     promptContext: {
       headMessageId: null,
       sessionRevision: 0,
+      historyEpoch: 0,
       system: "",
       messages: [],
       tools: [],
@@ -124,6 +125,7 @@ function createExecutionContext(
     promptContext: {
       headMessageId: null,
       sessionRevision: 0,
+      historyEpoch: 0,
       system: "",
       messages: [],
       tools: [],

@@ -345,18 +345,25 @@ export class SessionInteractionApplication {
     }
     const fromSession = this.dependencies.store.getSession(command.parentSessionId);
     if (!fromSession) throw new HttpError(404, "source session not found");
-    const session = await this.dependencies.store.cloneSession({
-      createdAt: this.dependencies.clock.nowMs(),
-      id: this.dependencies.ids.newSessionId(),
-      fromSession,
-      fromMessageId: command.forkBoundaryMessageId,
-      title: `${command.subtaskTitleBase} (fork)`,
-      targetKind: "subtask",
-      allowSourceWithActiveRun: true,
-      boundaryPolicy: "internal-resolved",
-      executionParent
-    });
-    return { session, createdSessionId: session.id };
+    try {
+      const session = await this.dependencies.store.cloneSession({
+        createdAt: this.dependencies.clock.nowMs(),
+        id: this.dependencies.ids.newSessionId(),
+        fromSession,
+        fromMessageId: command.forkBoundaryMessageId,
+        title: `${command.subtaskTitleBase} (fork)`,
+        targetKind: "subtask",
+        allowSourceWithActiveRun: true,
+        boundaryPolicy: "internal-resolved",
+        executionParent
+      });
+      return { session, createdSessionId: session.id };
+    } catch (error) {
+      if (error instanceof StableForkSourceError && error.code === "CONTEXT_INVALID") {
+        throw new HttpError(409, "fork source context is invalid", AgentSubtaskErrorCode.ForkSourceContextInvalid);
+      }
+      throw error;
+    }
   }
 
   private createSession(params: { workspaceId: string; title?: string; kind: "primary" | "subtask"; forkedFromSessionId?: string | null; forkedFromMessageId?: string | null } & SessionVisibilityInput) {

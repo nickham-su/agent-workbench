@@ -1,9 +1,11 @@
+import { createHash } from "node:crypto";
 import { discardRunQueuedReceipts } from "./message-queue/queued-receipt-cancellation.js";
-import type { AgentInteractiveInputBinding } from "@agent-workbench/shared/internal-contracts/agent-api";
-import { bindInteractiveAssistant, replaceInteractiveAssistantBinding, claimInteractiveAssistantBinding, assertInteractiveAssistantBinding, interactiveRunEnabled, type InputBindingSource } from "./message-queue/interactive-input-binding.store.js";
+import type { AgentApiCommitCompactionWithTerminalIntentRequest, AgentInteractiveInputBinding } from "@agent-workbench/shared/internal-contracts/agent-api";
+import { bindInteractiveAssistant, replaceInteractiveAssistantBinding, supersedeInteractiveAssistantBinding, claimInteractiveAssistantBinding, assertInteractiveAssistantBinding, interactiveRunEnabled, type InputBindingSource } from "./message-queue/interactive-input-binding.store.js";
 import { assertSessionQueueUnoccupied } from "./message-queue/message-queue.guard.js";
-import { assertSessionRuntimeUnblocked, registerRunRuntimeAdmission } from "./runtime-control/runtime-control.store.js";
+import { assertSessionRuntimeUnblocked, isSessionRuntimeBlocked, registerRunRuntimeAdmission } from "./runtime-control/runtime-control.store.js";
 import { HttpError } from "../../app/errors.js";
+import { getWorkspaceDeletionIntent } from "../workspaces/workspace-deletion.store.js";
 import { resolveSessionVisibility, type SessionVisibilityInput } from "./session/session-visibility.js";
 import { insertInitialAgentSessionTabState } from "../../infra/db/agent-session-tab-state.js";
 import type {
@@ -25,7 +27,7 @@ import type {
   AgentTerminalRunStatus,
   AgentToolExecutionStatus
 } from "@agent-workbench/shared";
-import { AgentCompactionMessageSchema, AgentOrdinaryMessageSchema, AgentModelRequestErrorSchema, isAgentTerminalCodeAllowed } from "@agent-workbench/shared";
+import { AgentCompactionMessageSchema, AgentOrdinaryMessageSchema, AgentModelRequestErrorSchema, isAgentTerminalCodeAllowed, primaryProjectionIdentity, samePrimaryProjectionIdentity } from "@agent-workbench/shared";
 import { Value } from "@sinclair/typebox/value";
 import {
   assertAgentProviderReplayUpdateCompatible,
@@ -36,6 +38,8 @@ import {
 import type { Db } from "../../infra/db/db.js";
 import {
   assertRetainedAnchorOnPreviousChain,
+  CompactionBoundaryNotClosedError,
+  RetainedAnchorValidationError,
   ModelContextInvariantError,
   ModelContextResolver,
   NoStableContextError,
@@ -159,11 +163,8 @@ export type SessionAgentModelOverrideRecord = {
   updatedAt: number;
 };
 
-type SessionRow = {
-  id: string; workspaceId: string; title: string; kind: "primary" | "subtask"; visibility: "listed" | "unlisted";
-  headMessageId: string | null; contextRootMessageId: string | null; revision: number;
-  forkedFromSessionId: string | null; forkedFromMessageId: string | null; createdAt: number; updatedAt: number;
-};
+type SessionRow = AgentSessionMessageState & { historyEpoch: number };
+
 type RunStateRow = {
   workspaceId: string; sessionId: string; status: "idle" | "running"; activeRunId: string | null;
   runNoticeText: string; modelRequestErrorJson: string | null; retryCount: number; nextRetryAt: number | null; activeAssistantMessageId: string | null;
@@ -188,8 +189,9 @@ function jsonValue(raw: string | null): unknown | null {
   if (raw == null) return null;
   try { return JSON.parse(raw); } catch { return null; }
 }
-function toSession(row: SessionRow): AgentSessionMessageState {
-  return { ...row, revision: Number(row.revision), createdAt: Number(row.createdAt), updatedAt: Number(row.updatedAt) };
+function toSession(row: AgentSessionMessageState & { historyEpoch?: number }): AgentSessionMessageState {
+  const { historyEpoch: _historyEpoch, ...session } = row;
+  return { ...session, revision: Number(row.revision), createdAt: Number(row.createdAt), updatedAt: Number(row.updatedAt) };
 }
 function toRunState(row: RunStateRow): AgentMessageSessionRunState {
   return {
@@ -219,7 +221,7 @@ function toExecution(row: ExecutionRow): AgentToolExecution {
 }
 
 function sessionRow(db: Db, workspaceId: string, sessionId: string): SessionRow | null {
-  return db.prepare(`select id, workspace_id as workspaceId, title, kind, visibility, head_message_id as headMessageId, context_root_message_id as contextRootMessageId, revision, forked_from_session_id as forkedFromSessionId, forked_from_message_id as forkedFromMessageId, created_at as createdAt, updated_at as updatedAt from agent_session where id = ? and workspace_id = ?`).get(sessionId, workspaceId) as SessionRow | undefined ?? null;
+  return db.prepare(`select id, workspace_id as workspaceId, title, kind, visibility, head_message_id as headMessageId, context_root_message_id as contextRootMessageId, revision, history_epoch as historyEpoch, forked_from_session_id as forkedFromSessionId, forked_from_message_id as forkedFromMessageId, created_at as createdAt, updated_at as updatedAt from agent_session where id = ? and workspace_id = ?`).get(sessionId, workspaceId) as SessionRow | undefined ?? null;
 }
 function messageRow(db: Db, messageId: string): MessageRow | null {
   return db.prepare(`select id, workspace_id as workspaceId, previous_message_id as previousMessageId,
@@ -391,8 +393,10 @@ function writeRunState(db: Db, input: {
     nextRetryAt: Object.hasOwn(input, "nextRetryAt") ? input.nextRetryAt ?? null : current.nextRetryAt
   });
 }
-function updateSessionPointer(db: Db, params: { workspaceId: string; sessionId: string; headMessageId: string | null; contextRootMessageId: string | null; revision: number; now: number }) {
-  db.prepare(`update agent_session set head_message_id = @headMessageId, context_root_message_id = @contextRootMessageId, revision = @revision, updated_at = @now where id = @sessionId and workspace_id = @workspaceId`).run(params);
+function updateSessionPointer(db: Db, params: { workspaceId: string; sessionId: string; headMessageId: string | null; contextRootMessageId: string | null; revision: number; now: number; bumpHistoryEpoch?: boolean }) {
+  db.prepare(`update agent_session set head_message_id = @headMessageId, context_root_message_id = @contextRootMessageId,
+    revision = @revision, history_epoch = history_epoch + @epochDelta, updated_at = @now
+    where id = @sessionId and workspace_id = @workspaceId`).run({ ...params, epochDelta: params.bumpHistoryEpoch ? 1 : 0 });
 }
 function messageTerminal(status: AgentMessageStatus) { return TERMINAL_MESSAGE_STATUSES.has(status); }
 function executionTerminal(status: AgentToolExecutionStatus) { return TERMINAL_EXECUTION_STATUSES.has(status); }
@@ -426,12 +430,12 @@ export function createMessageSession(db: Db, input: { id: string; workspaceId: s
 export function getMessageSession(db: Db, workspaceId: string, sessionId: string): AgentSessionMessageState | null { const row = sessionRow(db, workspaceId, sessionId); return row ? toSession(row) : null; }
 
 export function getMessageSessionById(db: Db, sessionId: string): AgentSessionMessageState | null {
-  const row = db.prepare(`select id,workspace_id as workspaceId,title,kind,visibility,head_message_id as headMessageId,context_root_message_id as contextRootMessageId,revision,forked_from_session_id as forkedFromSessionId,forked_from_message_id as forkedFromMessageId,created_at as createdAt,updated_at as updatedAt from agent_session where id=?`).get(sessionId) as SessionRow | undefined;
+  const row = db.prepare(`select id,workspace_id as workspaceId,title,kind,visibility,head_message_id as headMessageId,context_root_message_id as contextRootMessageId,revision,forked_from_session_id as forkedFromSessionId,forked_from_message_id as forkedFromMessageId,created_at as createdAt,updated_at as updatedAt from agent_session where id=?`).get(sessionId) as AgentSessionMessageState | undefined;
   return row ? toSession(row) : null;
 }
 
 export function listMessageSessions(db: Db, workspaceId: string): AgentSessionMessageState[] {
-  return (db.prepare(`select id,workspace_id as workspaceId,title,kind,visibility,head_message_id as headMessageId,context_root_message_id as contextRootMessageId,revision,forked_from_session_id as forkedFromSessionId,forked_from_message_id as forkedFromMessageId,created_at as createdAt,updated_at as updatedAt from agent_session where workspace_id=? and visibility='listed' order by updated_at desc`).all(workspaceId) as SessionRow[]).map(toSession);
+  return (db.prepare(`select id,workspace_id as workspaceId,title,kind,visibility,head_message_id as headMessageId,context_root_message_id as contextRootMessageId,revision,forked_from_session_id as forkedFromSessionId,forked_from_message_id as forkedFromMessageId,created_at as createdAt,updated_at as updatedAt from agent_session where workspace_id=? and visibility='listed' order by updated_at desc`).all(workspaceId) as AgentSessionMessageState[]).map(toSession);
 }
 export function getMessageRunState(db: Db, workspaceId: string, sessionId: string): AgentMessageSessionRunState | null {
   const row = db.prepare(`
@@ -515,25 +519,37 @@ export function getToolExecution(db: Db, executionId: string): AgentToolExecutio
   return row ? toExecution(row) : null;
 }
 
+type CompactionCommitScope = { workspaceId: string; sessionId: string; runId: string; messageId: string };
+
+function matchesCompactionRun(message: MessageRow, input: CompactionCommitScope) {
+  return message.workspaceId === input.workspaceId && message.type === "compaction"
+    && message.status === "completed" && message.originSessionId === input.sessionId && message.originRunId === input.runId;
+}
+
+function manualCompactionSucceeded(run: AgentRunRecord) {
+  return (run.executionPhase === "terminal_intent_persisted" && run.intendedTerminalStatus === "completed"
+      && run.intendedTerminalCode === "compaction_completed" && run.intendedTerminalDetail === null)
+    || (run.executionPhase === "terminal" && run.status === "completed"
+      && run.terminalResultCode === "compaction_completed" && run.terminalResultDetail === null);
+}
+
 /**
  * Confirms a persisted compaction artifact owned by this Run, even if the
  * session head has subsequently advanced or the manual intent has converged.
  * A negative observation is not proof that an in-flight commit cannot arrive.
  */
-export function hasCommittedCompactionArtifact(db: Db, input: {
-  workspaceId: string; sessionId: string; runId: string; messageId: string;
-}) {
-  const message = getMessage(db, input.messageId);
-  if (!message || message.workspaceId !== input.workspaceId || message.type !== "compaction"
-    || message.status !== "completed" || message.originSessionId !== input.sessionId
-    || message.originRunId !== input.runId) return false;
-  const run = getRunRecord(db, input.runId);
-  if (!run || run.workspaceId !== input.workspaceId || run.sessionId !== input.sessionId) return false;
-  if (run.runKind !== "manual_compaction") return true;
-  const intent = getPersistedRunTerminalIntent(db, input);
-  return (intent?.status === "completed" && intent.code === "compaction_completed" && intent.detail === null)
-    || (run.status === "completed" && run.executionPhase === "terminal"
-      && run.terminalResultCode === "compaction_completed" && run.terminalResultDetail === null);
+export function confirmCompactionCommit(db: Db, input: CompactionCommitScope) {
+  return db.transaction(() => {
+    const message = messageRow(db, input.messageId);
+    const run = getRunRecord(db, input.runId);
+    if (run?.workspaceId !== input.workspaceId || run.sessionId !== input.sessionId) return "not_committed" as const;
+    if (message) {
+      return matchesCompactionRun(message, input) && getMessage(db, input.messageId) != null && (run.runKind !== "manual_compaction" || manualCompactionSucceeded(run))
+        ? "committed" as const : "not_committed" as const;
+    }
+    return run.executionPhase === "terminal_intent_persisted" || run.executionPhase === "terminal"
+      ? "closed_without_artifact" as const : "not_committed" as const;
+  })();
 }
 
 export function getMessageSessionHead(db: Db, input: { workspaceId: string; sessionId: string }): { headMessageId: string | null; revision: number } | null {
@@ -566,14 +582,15 @@ export function hasNonTerminalVisibleMessageWork(db: Db, input: { workspaceId: s
   return Boolean(db.prepare(`select 1 from agent_tool_execution execution join agent_message_part part on part.id=execution.call_part_id where part.message_id in (${placeholders}) and execution.status in ('queued','running') limit 1`).get(...messages.map((message) => message.id)));
 }
 
-export function appendStreamingAssistant(db: Db, input: Omit<Parameters<typeof appendMessage>[1], "type" | "status" | "parts"> & { runId: string; inputBinding?: AgentInteractiveInputBinding; inputSource?: InputBindingSource }) {
+export function appendStreamingAssistant(db: Db, input: Omit<Parameters<typeof appendMessage>[1], "type" | "status" | "parts"> & { runId: string; inputBinding?: AgentInteractiveInputBinding; inputSource?: InputBindingSource; retry?: { expectedHeadMessageId: string | null; expectedRevision: number } }) {
   return db.transaction(() => {
     const existing = messageRow(db, input.id);
     if (existing) {
       const session = sessionRow(db, input.workspaceId, input.sessionId);
       const state = getMessageRunState(db, input.workspaceId, input.sessionId);
       const matches = existing.workspaceId === input.workspaceId
-        && existing.previousMessageId === input.expectedHeadMessageId
+        && existing.previousMessageId === (input.retry ? input.retry.expectedHeadMessageId : input.expectedHeadMessageId)
+        && (!input.retry || existing.updatedRevision === input.retry.expectedRevision + 1)
         && existing.replacesMessageId === (input.replacesMessageId ?? null)
         && existing.type === "assistant"
         && existing.status === "streaming"
@@ -590,15 +607,19 @@ export function appendStreamingAssistant(db: Db, input: Omit<Parameters<typeof a
       return asOrdinaryMessage(getMessage(db, input.id)!);
     }
     if (!assertFence(db, input)) throw new Error("run fence rejected streaming assistant creation");
-    const message = appendMessage(db, { ...input, type: "assistant", status: "streaming", originRunId: input.runId, parts: [] });
     const state = getMessageRunState(db, input.workspaceId, input.sessionId)!;
+    if (input.retry) assertSessionRuntimeUnblocked(db, input.workspaceId, input.sessionId);
+    if (input.retry && (input.inputSource === "local_fallback" || state.activeAssistantMessageId !== null
+      || state.retryCount < 1 || state.nextRetryAt === null)) {
+      throw new AgentStreamingAssistantReplayMismatchError();
+    }
+    const message = appendMessage(db, { ...input, ...input.retry, type: "assistant", status: "streaming", originRunId: input.runId, parts: [] });
     writeRunState(db, {
       workspaceId: input.workspaceId, sessionId: input.sessionId, updatedAt: input.createdAt,
       activeAssistantMessageId: message.id,
       nonTerminalMessageIds: [...new Set([...state.nonTerminalMessageIds, message.id])],
-      // This is the first normal model step after compaction (or a skip).
-      // Clear only on the new-message path; a replay must not erase newer notices.
-      runNoticeText: "", retryCount: 0, nextRetryAt: null,
+      // A retry begin is not evidence of a successful Provider request.
+      ...(input.retry ? {} : { runNoticeText: "", retryCount: 0, nextRetryAt: null }),
     });
     bindInteractiveAssistant(db, { ...input, messageId: input.id, source: input.inputSource ?? "worker_model" });
     return asOrdinaryMessage(message);
@@ -840,6 +861,7 @@ export function discardStreamingAssistant(db: Db, input: {
     const revision = session.revision + 1;
     db.prepare("update agent_message set status='superseded',updated_revision=?,updated_at=? where id=?")
       .run(revision, input.updatedAt, input.messageId);
+    supersedeInteractiveAssistantBinding(db, input.messageId);
     writeRunState(db, {
       workspaceId: input.workspaceId, sessionId: input.sessionId, updatedAt: input.updatedAt,
       activeAssistantMessageId: null,
@@ -863,7 +885,7 @@ export function moveMessageHead(db: Db, input: { workspaceId: string; sessionId:
       const pending = db.prepare(`select 1 from agent_tool_execution execution join agent_message_part part on part.id = execution.call_part_id where part.message_id = ? and execution.status in ('queued','running') limit 1`).get(target.id);
       if (pending) throw new AgentMessageDomainError("MESSAGE_TARGET_HAS_NON_TERMINAL_EXECUTIONS");
     }
-    updateSessionPointer(db, { workspaceId: input.workspaceId, sessionId: input.sessionId, headMessageId: target.id, contextRootMessageId: session.contextRootMessageId, revision: session.revision + 1, now: input.updatedAt });
+    updateSessionPointer(db, { workspaceId: input.workspaceId, sessionId: input.sessionId, headMessageId: target.id, contextRootMessageId: session.contextRootMessageId, bumpHistoryEpoch: target.id !== session.headMessageId, revision: session.revision + 1, now: input.updatedAt });
   })();
 }
 
@@ -882,6 +904,7 @@ export function revertBeforeUserMessage(db: Db, input: { workspaceId: string; se
       sessionId: input.sessionId,
       headMessageId: target.previousMessageId,
       contextRootMessageId: removesContextRoot ? null : session.contextRootMessageId,
+      bumpHistoryEpoch: true,
       revision: session.revision + 1,
       now: input.updatedAt
     });
@@ -909,7 +932,7 @@ function asOrdinaryMessage(message: AgentMessage | HydratedMessage): AgentOrdina
  * Internal compaction write primitive. Production callers must use a Run-fenced
  * artifact-only entrypoint or the manual artifact-plus-intent atomic entrypoint.
  */
-function commitCompactionMessageCurrent(db: Db, input: { id: string; workspaceId: string; sessionId: string; runId?: string | null; expectedHeadMessageId: string | null; expectedRevision: number; textPartId: string; text: string; retainedFromMessageId?: string | null; createdAt: number; effectiveRetainedAnchorAlreadyValidated?: boolean }): AgentCompactionMessage {
+function commitCompactionMessageCurrent(db: Db, input: { id: string; workspaceId: string; sessionId: string; runId?: string | null; expectedHeadMessageId: string | null; expectedRevision: number; textPartId: string; text: string; retainedFromMessageId?: string | null; createdAt: number; effectiveRetainedAnchorAlreadyValidated?: boolean; clearForegroundNotice?: boolean; commitFingerprint?: string | null }): AgentCompactionMessage {
   const session = assertCurrent(db, input);
   if (!input.expectedHeadMessageId) throw new Error("cannot compact an empty session");
   if (!input.text.trim()) throw new Error("compaction summary must not be blank");
@@ -922,11 +945,16 @@ function commitCompactionMessageCurrent(db: Db, input: { id: string; workspaceId
   }
   const depth = assertPrevious(db, input.workspaceId, input.expectedHeadMessageId) + 1;
   const revision = session.revision + 1;
-  db.prepare(`insert into agent_message (id,workspace_id,previous_message_id,replaces_message_id,retained_from_message_id,depth,type,status,origin_session_id,origin_run_id,updated_revision,created_at,updated_at) values (?,?,?,?,?,?,'compaction','completed',?,?,?,?,?)`).run(input.id, input.workspaceId, input.expectedHeadMessageId, null, input.retainedFromMessageId ?? null, depth, input.sessionId, input.runId ?? null, revision, input.createdAt, input.createdAt);
+  db.prepare(`insert into agent_message (id,workspace_id,previous_message_id,replaces_message_id,retained_from_message_id,depth,type,status,
+    origin_session_id,origin_run_id,updated_revision,created_at,updated_at,compaction_commit_fingerprint)
+    values (?,?,?,?,?,?,'compaction','completed',?,?,?,?,?,?)`)
+    .run(input.id, input.workspaceId, input.expectedHeadMessageId, null, input.retainedFromMessageId ?? null, depth, input.sessionId,
+      input.runId ?? null, revision, input.createdAt, input.createdAt, input.commitFingerprint ?? null);
   insertParts(db, input.id, [{ id: input.textPartId, position: 0, type: "text", text: input.text }], revision, input.createdAt);
   indexEligibleCompletedTextParts(db, input.id, input.createdAt);
-  updateSessionPointer(db, { workspaceId: input.workspaceId, sessionId: input.sessionId, headMessageId: input.id, contextRootMessageId: input.id, revision, now: input.createdAt });
-  db.prepare("update session_run_state set last_response_total_tokens=null, run_notice_text='', model_request_error_json=null, retry_count=0, next_retry_at=null, updated_at=? where workspace_id=? and session_id=?")
+  updateSessionPointer(db, { workspaceId: input.workspaceId, sessionId: input.sessionId, headMessageId: input.id, contextRootMessageId: input.id, bumpHistoryEpoch: true, revision, now: input.createdAt });
+  const resetNotice = input.clearForegroundNotice ? ", run_notice_text='', model_request_error_json=null, retry_count=0, next_retry_at=null" : "";
+  db.prepare(`update session_run_state set last_response_total_tokens=null${resetNotice}, updated_at=? where workspace_id=? and session_id=?`)
     .run(input.createdAt, input.workspaceId, input.sessionId);
   return asCompactionMessage(getMessage(db, input.id)!);
 }
@@ -941,73 +969,131 @@ export function commitCompactionMessageForTest(db: Db, input: { id: string; work
   })();
 }
 
-/** Commits compaction only while this Run still owns the Session fence. */
-export function commitCompactionMessageWithRunFence(db: Db, input: {
+type RunCompactionCommit = {
   id: string; workspaceId: string; sessionId: string; runId: string;
   expectedHeadMessageId: string | null; expectedRevision: number;
-  textPartId: string; text: string; retainedFromMessageId?: string | null; createdAt: number; primaryProfile?: PrimaryProjectionProfile;
-}): AgentCompactionMessage | null {
+  textPartId: string; text: string; retainedFromMessageId?: string | null; createdAt: number;
+  primaryProfile?: PrimaryProjectionProfile;
+  candidate?: AgentApiCommitCompactionWithTerminalIntentRequest["candidate"];
+};
+
+function frozenCompactionCommitFingerprint(candidate: RunCompactionCommit["candidate"]) {
+  if (!candidate) return null;
+  const { cutoffMessageId, contextRootMessageId, historyEpoch, projectionIdentity: identity } = candidate;
+  // The other immutable fields (including ownership, CAS, text, and IDs)
+  // are checked against the artifact itself. This ordered tuple binds only
+  // the frozen guards that are not otherwise represented by Message/Part.
+  return createHash("sha256").update(JSON.stringify([
+    "frozen-compaction-v1", cutoffMessageId, contextRootMessageId, historyEpoch,
+    identity.providerId, identity.adapter, identity.modelId, identity.providerModelId,
+  ])).digest("hex");
+}
+
+export class CompactionCommitRejectedError extends Error {
+  constructor(readonly reason: "run_fence_lost" | "invalid_candidate" | "unsafe_boundary" | "projection_identity_mismatch" | "replay_conflict", message: string = reason) {
+    super(message);
+  }
+}
+
+/** The one Run-fenced write path, shared by synchronous and frozen candidates. */
+export function commitRunCompaction(db: Db, input: RunCompactionCommit & { manual: boolean },
+  resolvePrimaryProfile?: (run: AgentRunRecord, session: AgentSessionMessageState) => PrimaryProjectionProfile,
+): AgentCompactionMessage {
   return db.transaction(() => {
     const run = getRunRecord(db, input.runId);
-    if (run?.workspaceId === input.workspaceId && run.sessionId === input.sessionId
-      && run.runKind === "manual_compaction") {
-      throw new Error("manual compaction requires an atomic terminal intent");
+    const session = sessionRow(db, input.workspaceId, input.sessionId);
+    if (!session || !run || run.workspaceId !== input.workspaceId || run.sessionId !== input.sessionId) {
+      if (input.candidate) throw new CompactionCommitRejectedError("run_fence_lost");
+      throw new HttpError(404, "run not found");
     }
+    if (run.runKind === "manual_compaction" ? !input.manual : input.manual || (run.runKind !== "user" && run.runKind !== "subtask")) {
+      throw new HttpError(400, run.runKind === "manual_compaction" ? "manual compaction requires an atomic terminal intent" : "run kind is not eligible for this compaction terminal intent");
+    }
+    // Replay binds the original guards without consulting the current profile,
+    // coordinates, or write fences again. Null is exclusive to legacy writes.
+    const commitFingerprint = frozenCompactionCommitFingerprint(input.candidate);
     const existing = messageRow(db, input.id);
     if (existing) {
-      const part = db.prepare(`select id, position, type, text, created_at as createdAt, updated_at as updatedAt from agent_message_part where id = ? and message_id = ?`).get(input.textPartId, input.id) as {
-        id: string; position: number; type: string; text: string | null; createdAt: number; updatedAt: number;
-      } | undefined;
-      const partCount = (db.prepare(`select count(*) as count from agent_message_part where message_id = ?`).get(input.id) as {
-        count: number;
-      }).count;
-      const session = sessionRow(db, input.workspaceId, input.sessionId);
-      const exactReplay = existing.workspaceId === input.workspaceId
-        && existing.type === "compaction"
-        && existing.status === "completed"
-        && existing.previousMessageId === input.expectedHeadMessageId
-        && existing.replacesMessageId === null
+      const persisted = db.prepare("select compaction_commit_fingerprint as fingerprint from agent_message where id=?")
+        .get(input.id) as { fingerprint: string | null };
+      const parts = messageParts(db, input.id);
+      const part = parts[0];
+      const revision = input.expectedRevision + 1;
+      if (persisted.fingerprint === commitFingerprint
+        && matchesCompactionRun(existing, { ...input, messageId: input.id })
+        && existing.previousMessageId === input.expectedHeadMessageId && existing.replacesMessageId === null
         && (existing.retainedFromMessageId ?? null) === (input.retainedFromMessageId ?? null)
-        && existing.originSessionId === input.sessionId
-        && existing.originRunId === input.runId
-        && existing.createdAt === input.createdAt
-        && existing.updatedAt === input.createdAt
-        && partCount === 1
-        && part?.position === 0
-        && part.type === "text"
-        && part.text === input.text
-        && part.createdAt === input.createdAt
-        && part.updatedAt === input.createdAt
-        && session?.headMessageId === input.id
-        && session.contextRootMessageId === input.id
-        && session.revision === input.expectedRevision + 1;
-      return exactReplay ? asCompactionMessage(getMessage(db, input.id)!) : null;
+        && existing.updatedRevision === revision && existing.createdAt === input.createdAt && existing.updatedAt === input.createdAt
+        && parts.length === 1 && part?.id === input.textPartId && part.position === 0 && part.type === "text" && part.text === input.text
+        && part.updatedRevision === revision && part.createdAt === input.createdAt && part.updatedAt === input.createdAt
+        && (!input.manual || manualCompactionSucceeded(run))) {
+        return asCompactionMessage(getMessage(db, input.id)!);
+      }
+      throw new CompactionCommitRejectedError("replay_conflict", "compaction replay conflicts with persisted result");
     }
-    if (!assertFence(db, input)) return null;
-    // Cancellation may have persisted a terminal intent before convergence
-    // releases the session fence. A late proactive commit must not append to
-    // a Run whose work phase has already ended.
-    if (!run || !["work_pending", "work_in_progress"].includes(run.executionPhase)) return null;
+    if (getWorkspaceDeletionIntent(db, input.workspaceId)
+      || isSessionRuntimeBlocked(db, input.workspaceId, input.sessionId)
+      || !assertFence(db, input)
+      || (run.executionPhase !== "work_pending" && run.executionPhase !== "work_in_progress")
+      || run.intendedTerminalStatus != null) {
+      throw new CompactionCommitRejectedError("run_fence_lost", "run is not eligible to commit compaction");
+    }
+    const candidate = input.candidate;
+    // A structural change invalidates this candidate even if the write coordinates are also stale.
+    if (candidate && (session.historyEpoch !== candidate.historyEpoch
+      || session.contextRootMessageId !== candidate.contextRootMessageId || !input.retainedFromMessageId)) {
+      throw new CompactionCommitRejectedError("invalid_candidate");
+    }
+    if (session.headMessageId !== input.expectedHeadMessageId || session.revision !== input.expectedRevision) {
+      throw new AgentMessageConflictError(session.headMessageId, session.revision);
+    }
+    if (getMessageRunState(db, input.workspaceId, input.sessionId)?.activeAssistantMessageId != null) {
+      throw new CompactionCommitRejectedError("unsafe_boundary");
+    }
+    if (!input.manual && !candidate) {
+      throw new CompactionCommitRejectedError("invalid_candidate");
+    }
+    let profile: PrimaryProjectionProfile | undefined;
     if (input.retainedFromMessageId != null) {
-      if (!input.primaryProfile) throw new Error("primary profile is required for a retained compaction anchor");
-      assertPrimaryProfileMatchesRun(getRunRecord(db, input.runId), input.primaryProfile);
-      new ModelContextResolver(db).assertRetainedAnchorInEffectiveOriginalBlocks({
-        workspaceId: input.workspaceId,
-        sessionId: input.sessionId,
-        expectedHeadMessageId: input.expectedHeadMessageId,
-        expectedRevision: input.expectedRevision,
-        retainedFromMessageId: input.retainedFromMessageId,
-        primaryProfile: input.primaryProfile,
-      });
+      try {
+        profile = resolvePrimaryProfile?.(run, toSession(session)) ?? input.primaryProfile;
+      } catch (error) {
+        // The old selection may no longer be legal (for example its model was
+        // removed). That cannot authorize a write from a frozen candidate.
+        if (candidate && error instanceof HttpError && (error.statusCode === 400 || error.statusCode === 404)) {
+          throw new CompactionCommitRejectedError("projection_identity_mismatch");
+        }
+        throw error;
+      }
+      if (!profile) throw new Error("primary profile is required for a retained compaction anchor");
+      if (candidate && (profile.provider.id !== run.providerId || profile.model.id !== run.modelId
+        || !samePrimaryProjectionIdentity(candidate.projectionIdentity, primaryProjectionIdentity(profile)))) {
+        throw new CompactionCommitRejectedError("projection_identity_mismatch");
+      }
+      assertPrimaryProfileMatchesRun(run, profile);
     }
-    return commitCompactionMessageCurrent(db, input);
-  })();
+    try {
+      new ModelContextResolver(db).assertRetainedAnchorInEffectiveOriginalBlocks({
+        ...input, retainedFromMessageId: input.retainedFromMessageId ?? null, primaryProfile: profile,
+        cutoffMessageId: candidate?.cutoffMessageId, requireClosedBoundary: true,
+      });
+    } catch (error) {
+      if (candidate && error instanceof RetainedAnchorValidationError) throw new CompactionCommitRejectedError("invalid_candidate");
+      if (error instanceof CompactionBoundaryNotClosedError) throw new CompactionCommitRejectedError("unsafe_boundary");
+      throw error;
+    }
+    const message = commitCompactionMessageCurrent(db, { ...input, effectiveRetainedAnchorAlreadyValidated: true, clearForegroundNotice: input.manual, commitFingerprint });
+    if (input.manual) persistRunTerminalIntentCurrent(db, run,
+      { ...input, status: "completed", code: "compaction_completed", detail: null, updatedAt: input.createdAt }, "compaction_commit");
+    return message;
+  }).immediate();
 }
 
 export function forkMessageSession(db: Db, input: {
   id: string; workspaceId: string; sourceSessionId: string; expectedHeadMessageId: string | null;
   expectedRevision: number; targetMessageId: string; title: string; kind: "primary" | "subtask"; createdAt: number;
   allowSourceWithActiveRun?: boolean;
+  boundaryPolicy?: "public-user-assistant" | "internal-resolved";
 } & SessionVisibilityInput) {
   return db.transaction(() => {
     const source = assertCurrent(db, { workspaceId: input.workspaceId, sessionId: input.sourceSessionId, expectedHeadMessageId: input.expectedHeadMessageId, expectedRevision: input.expectedRevision });
@@ -1027,13 +1113,32 @@ export function forkMessageSession(db: Db, input: {
       workspaceId: input.workspaceId,
       sourceHeadMessageId: source.headMessageId,
       targetMessageId: input.targetMessageId,
+      includeTargetCompaction: input.boundaryPolicy === "internal-resolved"
+        && input.kind === "subtask" && Boolean(input.allowSourceWithActiveRun),
     });
     const target = ancestry.target;
-    if (ancestry.contextRootMessageId) assertForkContextRoot(db, input.workspaceId, ancestry.contextRootMessageId);
+    const targetsSummary = target.type === "compaction" && ancestry.contextRootMessageId === target.id;
+    if (!targetsSummary && ancestry.contextRootMessageId) assertForkContextRoot(db, input.workspaceId, ancestry.contextRootMessageId);
     if (!input.allowSourceWithActiveRun && (target.type === "user" || target.type === "assistant")) {
       assertForkHistoryStable(db, target.id, ancestry.contextRootMessageId);
     }
-    if (!messageTerminal(target.status) || (target.type !== "user" && target.type !== "assistant")) throw new AgentMessageDomainError("FORK_TARGET_INVALID");
+    if (targetsSummary) {
+      try {
+        const summary = assertForkContextRoot(db, input.workspaceId, target.id);
+        // The caller Assistant and older archive are outside the child history.
+        new ModelContextResolver(db).resolveStableForkBoundary({
+          workspaceId: input.workspaceId, sessionId: source.id, headMessageId: target.id,
+          contextRootMessageId: target.id, revision: source.revision,
+        }, summary.retainedFromMessageId ?? summary.id);
+      } catch (error) {
+        if (error instanceof AgentMessageGraphInvariantError || error instanceof ModelContextInvariantError) {
+          throw new StableForkSourceError("CONTEXT_INVALID");
+        }
+        throw error;
+      }
+    } else if (!messageTerminal(target.status) || (target.type !== "user" && target.type !== "assistant")) {
+      throw new AgentMessageDomainError("FORK_TARGET_INVALID");
+    }
     if (target.type === "assistant") {
       const pending = db.prepare(`select 1 from agent_tool_execution execution join agent_message_part part on part.id = execution.call_part_id where part.message_id = ? and execution.status in ('queued','running') limit 1`).get(target.id);
       if (pending) throw new AgentMessageDomainError("FORK_TARGET_HAS_NON_TERMINAL_EXECUTIONS");
@@ -1218,6 +1323,7 @@ function resolveForkAncestryAtTarget(db: Db, input: {
   workspaceId: string;
   sourceHeadMessageId: string;
   targetMessageId: string;
+  includeTargetCompaction?: boolean;
 }): { target: ForkAncestryRow & { id: string; type: AgentMessageType; status: AgentMessageStatus }; contextRootMessageId: string | null } {
   const sourceToTarget = db.prepare(`
     with recursive ancestry(id, previous_message_id, workspace_id, type, status, depth, path, missing, cross_workspace, cycle) as (
@@ -1249,6 +1355,9 @@ function resolveForkAncestryAtTarget(db: Db, input: {
   }
   if (target.id == null || target.type == null || target.status == null) {
     throw new AgentMessageGraphInvariantError("target row is incomplete");
+  }
+  if (input.includeTargetCompaction && target.type === "compaction") {
+    return { target: { ...target, id: target.id, type: target.type, status: target.status }, contextRootMessageId: target.id };
   }
   if (target.previousMessageId == null) {
     return { target: target as ForkAncestryRow & { id: string; type: AgentMessageType; status: AgentMessageStatus }, contextRootMessageId: null };
@@ -1345,6 +1454,7 @@ function assertForkContextRoot(db: Db, workspaceId: string, rootMessageId: strin
         retainedFromMessageId: root.retainedFromMessageId,
       });
     }
+    return root;
   } catch (error) {
     if (error instanceof ForkContextRootStructureError || error instanceof ModelContextInvariantError) {
       throw new AgentMessageGraphInvariantError("selected compaction root is invalid");
@@ -1399,7 +1509,8 @@ function toRunRecord(row: Record<string, unknown>): AgentRunRecord {
 function terminalResultCodeFor(runKind: AgentRunKind, status: AgentTerminalRunStatus): AgentTerminalResultCode {
   if (status === "cancelled") return "run_cancelled";
   if (status === "completed") {
-    return runKind === "subtask" ? "subtask_completed" : runKind === "manual_compaction" ? "compaction_completed" : "run_completed";
+    if (runKind === "manual_compaction") throw new Error("manual compaction success requires an atomic summary commit");
+    return runKind === "subtask" ? "subtask_completed" : "run_completed";
   }
   return runKind === "subtask" ? "subtask_failed" : runKind === "manual_compaction" ? "compaction_failed" : "run_failed";
 }
@@ -1556,25 +1667,33 @@ export function persistRunTerminalIntent(db: Db, input: TerminalIntentInput): "u
     if (!run || run.workspaceId !== input.workspaceId || run.sessionId !== input.sessionId) {
       throw new Error("terminal intent run is not eligible");
     }
-    assertTerminalTuple(run, input.status, input.code, input.detail);
-    const result = db.prepare(`
-      update agent_run
-      set execution_phase='terminal_intent_persisted', intended_terminal_status=@status,
-        intended_terminal_code=@code, intended_terminal_detail=@detail, updated_at=@updatedAt
-      where run_id=@runId and workspace_id=@workspaceId and session_id=@sessionId
-        and status='running' and execution_phase in ('work_pending','work_in_progress')
-    `).run(input);
-    if (result.changes === 1) { discardRunQueuedReceipts(db, input, input.updatedAt); return "updated" as const; }
-    const current = getRunRecord(db, input.runId);
-    if (current?.workspaceId === input.workspaceId && current.sessionId === input.sessionId
-      && current.executionPhase === "terminal_intent_persisted"
-      && current.intendedTerminalStatus === input.status
-      && current.intendedTerminalCode === input.code
-      && current.intendedTerminalDetail === input.detail) {
-      return "already_persisted" as const;
-    }
-    throw new Error("terminal intent conflicts with current run state");
+    return persistRunTerminalIntentCurrent(db, run, input, "generic");
   })();
+}
+
+function persistRunTerminalIntentCurrent(
+  db: Db, run: AgentRunRecord, input: TerminalIntentInput, source: "generic" | "compaction_commit",
+): "updated" | "already_persisted" {
+  assertTerminalTuple(run, input.status, input.code, input.detail);
+  if (run.executionPhase === "terminal_intent_persisted"
+    && run.intendedTerminalStatus === input.status
+    && run.intendedTerminalCode === input.code
+    && run.intendedTerminalDetail === input.detail) {
+    return "already_persisted";
+  }
+  if (source === "generic" && input.code === "compaction_completed") {
+    throw new HttpError(409, "manual compaction success requires an atomic summary commit", "compaction_artifact_required");
+  }
+  const result = db.prepare(`
+    update agent_run
+    set execution_phase='terminal_intent_persisted', intended_terminal_status=@status,
+      intended_terminal_code=@code, intended_terminal_detail=@detail, updated_at=@updatedAt
+    where run_id=@runId and workspace_id=@workspaceId and session_id=@sessionId
+      and status='running' and execution_phase in ('work_pending','work_in_progress')
+  `).run(input);
+  if (result.changes !== 1) throw new Error("terminal intent conflicts with current run state");
+  discardRunQueuedReceipts(db, input, input.updatedAt);
+  return "updated";
 }
 
 /** 读取已持久化的 terminal intent，供幂等重放与终态收敛验证使用。 */
@@ -1802,67 +1921,6 @@ export function completeTerminalAssistantWithIntent(db: Db, input: {
       status: input.status, code: input.code, detail: input.detail, updatedAt: input.updatedAt,
     });
     return completed;
-  })();
-}
-
-/**
- * Atomically persists a manual compaction artifact and its completed terminal
- * intent. Exact replay is accepted only when both artifact and intent match.
- */
-export function commitCompactionWithTerminalIntent(db: Db, input: {
-  id: string; workspaceId: string; sessionId: string; runId: string; text: string;
-  expectedHeadMessageId: string | null; expectedRevision: number;
-  textPartId: string; retainedFromMessageId: string | null; createdAt: number;
-  primaryProfile?: PrimaryProjectionProfile;
-}) {
-  return db.transaction(() => {
-    const run = getRunRecord(db, input.runId);
-    if (!run || run.workspaceId !== input.workspaceId || run.sessionId !== input.sessionId
-      || run.runKind !== "manual_compaction" || run.status !== "running") {
-      throw new Error("run is not eligible to commit compaction");
-    }
-    const existing = messageRow(db, input.id);
-    if (existing) {
-      const existingMessage = getMessage(db, input.id);
-      const compaction = existingMessage ? asCompactionMessage(existingMessage) : null;
-      const part = compaction?.parts[0];
-      const session = getMessageSession(db, input.workspaceId, input.sessionId);
-      const replay = existing.workspaceId === input.workspaceId && existing.originSessionId === input.sessionId
-        && existing.originRunId === input.runId && existing.type === "compaction" && existing.status === "completed"
-        && existing.previousMessageId === input.expectedHeadMessageId && existing.replacesMessageId === null
-        && existing.retainedFromMessageId === input.retainedFromMessageId && existing.createdAt === input.createdAt
-        && existing.updatedAt === input.createdAt && existing.updatedRevision === input.expectedRevision + 1
-        && session?.headMessageId === input.id && session.contextRootMessageId === input.id
-        && session.revision === input.expectedRevision + 1
-        && part?.id === input.textPartId && part.messageId === input.id && part.position === 0
-        && part.text === input.text && part.createdAt === input.createdAt && part.updatedAt === input.createdAt
-        && part.updatedRevision === input.expectedRevision + 1;
-      const persisted = getPersistedRunTerminalIntent(db, input);
-      if (replay && persisted?.status === "completed" && persisted.code === "compaction_completed" && persisted.detail === null) return compaction!;
-      throw new Error("compaction replay conflicts with persisted result");
-    }
-    if (!(["work_pending", "work_in_progress"] as string[]).includes(run.executionPhase) || !assertFence(db, input)) {
-      throw new Error("run is not eligible to commit compaction");
-    }
-    assertTerminalTuple(run, "completed", "compaction_completed", null);
-    if (input.retainedFromMessageId != null && !input.primaryProfile) {
-      throw new Error("primary profile is required for a retained compaction anchor");
-    }
-    if (input.retainedFromMessageId != null) assertPrimaryProfileMatchesRun(run, input.primaryProfile!);
-    new ModelContextResolver(db).assertRetainedAnchorInEffectiveOriginalBlocks({
-      workspaceId: input.workspaceId,
-      sessionId: input.sessionId,
-      expectedHeadMessageId: input.expectedHeadMessageId,
-      expectedRevision: input.expectedRevision,
-      retainedFromMessageId: input.retainedFromMessageId,
-      primaryProfile: input.primaryProfile!,
-    });
-    const message = commitCompactionMessageCurrent(db, { ...input, effectiveRetainedAnchorAlreadyValidated: true });
-    persistRunTerminalIntent(db, {
-      workspaceId: input.workspaceId, sessionId: input.sessionId, runId: input.runId,
-      status: "completed", code: "compaction_completed", detail: null, updatedAt: input.createdAt,
-    });
-    return message;
   })();
 }
 

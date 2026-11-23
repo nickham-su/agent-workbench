@@ -61,7 +61,7 @@ test("tool output allows standalone text/error/image or a nonempty flat success 
     assert.equal(Value.Check(AgentToolResultOutputSchema, output), false);
   }
   const prompt = {
-    headMessageId: null, sessionRevision: 0, system: "", tools: [], pendingTools: [],
+    headMessageId: null, sessionRevision: 0, historyEpoch: 0, system: "", tools: [], pendingTools: [],
     lastResponseTotalTokens: null, uiLocale: null, workspaceRepoNames: [], externalSkills: [],
     messages: [{ role: "tool", content: [{ type: "tool-result", toolCallId: "call", toolName: "view_image", output: [text, image] }] }]
   };
@@ -82,7 +82,7 @@ test("current upload references require paths, compaction source exposes only tr
   const source = {
     workspaceId: "w", sessionId: "s", runId: "r", runKind: "user", triggerMessageId: null,
     agentId: "a", providerId: "p", modelId: "m", subtaskDepth: null, headMessageId: "msg",
-    contextRootMessageId: null, sessionRevision: 0, uiLocale: null, oneShotSystem: "", pendingBoundary: null,
+    contextRootMessageId: null, sessionRevision: 0, historyEpoch: 0, uiLocale: null, oneShotSystem: "", pendingBoundary: null,
     blocks: [{
       sourceMessageId: "msg", physical: { previousMessageId: null, depth: 0, originSessionId: null, originRunId: null, updatedRevision: 0 },
       message: { id: "msg", workspaceId: "w", previousMessageId: null, replacesMessageId: null, depth: 0,

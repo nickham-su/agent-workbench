@@ -3,9 +3,11 @@ import { test } from "node:test";
 import Database from "better-sqlite3";
 import { createAgentComposition } from "../agent.composition.js";
 import { HttpError } from "../../../app/errors.js";
+import { ModelContextResolver } from "../read-side/model-context-resolver.js";
+import { completeToolExecutionFixture } from "./context-writeback.helpers.js";
 import type { AgentApiSubtaskStartRequest, AgentApiSubtaskStartResponse } from "@agent-workbench/shared/internal-contracts/agent-api";
 import type { AgentSessionVisibility } from "@agent-workbench/shared";
-import { createMessageSession, createMessageRunRecord, appendMessage, getMessageSession, getMessageRunState } from "../agent-message.store.js";
+import { commitCompactionMessageForTest, createMessageSession, createMessageRunRecord, appendMessage, getMessageSession, getMessageRunState, getRunRecord, HistoricalForkSourceError, validateHistoricalForkSource } from "../agent-message.store.js";
 import { newSortableId } from "../../../utils/ids.js";
 import type { AgentIntegrationFixture } from "../testkit/agent-integration-testkit.js";
 import { createP2Fixture, createMessageRunForTest, createMessageToolAnchor, startToolExecutionForTest } from "./subtask.helpers.js";
@@ -80,6 +82,62 @@ for (const mode of ["new", "fork", "stable", "summary"] as const) {
     const tab = fixture.db.prepare("select visible from workspace_session_tab_state where session_id=?").get(child.id) as { visible: number };
     assert.equal(tab.visible, 0);
     assert.equal(getMessageRunState(fixture.db, fixture.workspaceId, child.id)!.activeRunId, result.runId);
+  });
+}
+
+for (const unclosedRetainedTool of [false, true]) {
+  test(`HTTP implicit Subtask Fork at direct summary predecessor (${unclosedRetainedTool ? "unclosed tool" : "valid"})`, async (t) => {
+    const fixture = await createP2Fixture(t, { agentWorkerConcurrency: 0 });
+    const { app, db, workspaceId } = fixture;
+    const parent = session(fixture, "listed");
+    const run = createMessageRunForTest({ fixture, sessionId: parent.id, subtaskDepth: 0 });
+    const closedCall = createMessageToolAnchor({ fixture, sessionId: parent.id, runId: run.runId, toolName: "todolist" });
+    completeToolExecutionFixture({ fixture, sessionId: parent.id, runId: run.runId, toolExecutionId: closedCall.toolExecutionId, resultPreview: "retained todo" });
+    const source = getMessageSession(db, workspaceId, parent.id)!;
+    const summary = commitCompactionMessageForTest(db, { id: newSortableId("msg"), workspaceId, sessionId: parent.id,
+      expectedHeadMessageId: source.headMessageId, expectedRevision: source.revision, textPartId: newSortableId("part"),
+      text: "parent summary", retainedFromMessageId: parent.headMessageId, createdAt: Date.now() });
+    if (unclosedRetainedTool) {
+      // Simulate invalid stored history without changing the current active-run bookkeeping.
+      db.prepare("update agent_tool_execution set status = 'running' where id = ?").run(closedCall.toolExecutionId);
+    }
+
+    const target = { mode: "fork" as const };
+    const anchor = createMessageToolAnchor({ fixture, sessionId: parent.id, runId: run.runId, toolName: "subtask",
+      input: { description: "child", prompt: "work", agentId: "default", session: target } });
+    startToolExecutionForTest({ fixture, sessionId: parent.id, runId: run.runId, toolExecutionId: anchor.toolExecutionId });
+    const visibleRows = db.prepare("select * from agent_message where origin_session_id = ? order by depth");
+    const parentBefore = visibleRows.all(parent.id);
+    const allBefore = snapshot(fixture);
+    const publicFork = await app.inject({ method: "POST", url: "/api/agent/sessions/fork",
+      payload: { fromSessionId: parent.id, fromMessageId: summary.id } });
+    assert.equal(publicFork.statusCode, 400, publicFork.body);
+    assert.throws(() => validateHistoricalForkSource(db, { workspaceId, sourceSessionId: parent.id, targetMessageId: summary.id }), HistoricalForkSourceError);
+
+    const response = await start(fixture, { workspaceId, parentSessionId: parent.id, parentRunId: run.runId,
+      parentToolExecutionId: anchor.toolExecutionId, description: "child", prompt: "work", agentId: "default", session: target });
+    if (unclosedRetainedTool) {
+      assert.equal(response.statusCode, 409, response.body);
+      assert.equal(response.json().message, "fork source context is invalid");
+      assert.deepEqual(snapshot(fixture), allBefore);
+      return;
+    }
+    assert.equal(response.statusCode, 200, response.body);
+    const childRun = response.json<AgentApiSubtaskStartResponse>();
+    const child = getMessageSession(db, workspaceId, childRun.sessionId)!;
+    const trigger = getRunRecord(db, childRun.runId)!.triggerMessageId;
+    assert.equal(child.forkedFromMessageId, summary.id);
+    assert.equal(child.contextRootMessageId, summary.id);
+    assert.equal(child.headMessageId, trigger);
+    const childMessages = db.prepare("select id, previous_message_id as predecessor, type from agent_message where origin_session_id = ? order by depth")
+      .all(child.id) as { id: string; predecessor: string | null; type: string }[];
+    // Child activation appends its system guard and trigger; the first one starts at S.
+    assert.deepEqual(childMessages.map((message) => message.type), ["system", "user"]);
+    assert.equal(childMessages[0]?.predecessor, summary.id);
+    assert.deepEqual(new ModelContextResolver(db).resolve({ workspaceId, sessionId: child.id }).blocks.map((block) => block.sourceMessageId),
+      [summary.id, parent.headMessageId, run.triggerMessageId, source.headMessageId, childMessages[0]?.id, trigger]);
+    assert.deepEqual(visibleRows.all(parent.id), parentBefore);
+    assert.equal((db.prepare("select count(*) as count from agent_message_part where message_id = ?").get(summary.id) as { count: number }).count, 1);
   });
 }
 

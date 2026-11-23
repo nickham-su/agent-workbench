@@ -54,6 +54,7 @@ function createApiClient(context = imageContext()) {
       async getExecutionProfile() { return baseProfile(); },
       async getPromptContext() { return context; },
       async createStreamingAssistant(input: Record<string, unknown>) { created.push(input); return { result: "updated" }; },
+      async discardStreamingAssistant() { return { result: "updated" }; },
       async flushAssistantParts() { return { result: "updated" }; },
       async completeAssistant() { return { result: "updated" }; },
       async completeTerminalAssistant() { return { result: "updated" as const }; },

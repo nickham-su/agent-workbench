@@ -71,12 +71,18 @@ export function listCurrentRunScopesForStop(db: Db, workspaceId: string, rootSes
     }
     return runs;
 }
-/** Shared transaction fence for old and new execution/history entry points. It does not block safe reads or receiving queued messages. */
-export function assertSessionRuntimeUnblocked(db: Db, workspaceId: string, sessionId: string) {
-    const blocked = db.prepare(`select state from agent_session_stop_barrier where workspace_id=? and root_session_id=? and state<>'quiescent'
+function findSessionRuntimeBlock(db: Db, workspaceId: string, sessionId: string) {
+    return db.prepare(`select state from agent_session_stop_barrier where workspace_id=? and root_session_id=? and state<>'quiescent'
     union all select state from agent_session_stop_target where workspace_id=? and target_session_id=? and state<>'quiescent' limit 1`).get(workspaceId, sessionId, workspaceId, sessionId) as {
         state: string;
     } | undefined;
+}
+export function isSessionRuntimeBlocked(db: Db, workspaceId: string, sessionId: string) {
+    return findSessionRuntimeBlock(db, workspaceId, sessionId) != null;
+}
+/** Shared transaction fence for old and new execution/history entry points. It does not block safe reads or receiving queued messages. */
+export function assertSessionRuntimeUnblocked(db: Db, workspaceId: string, sessionId: string) {
+    const blocked = findSessionRuntimeBlock(db, workspaceId, sessionId);
     if (blocked)
         throw new HttpError(409, "Agent runtime stop is not confirmed", blocked.state === "unknown" ? "AGENT_SESSION_STOP_UNKNOWN" : "AGENT_SESSION_STOP_PENDING");
 }

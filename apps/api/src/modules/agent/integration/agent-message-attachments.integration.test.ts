@@ -3,7 +3,10 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
 import type { ModelMessage } from "ai";
-import { AgentApiEndpoints } from "@agent-workbench/shared/internal-contracts/agent-api";
+import { primaryProjectionIdentity } from "@agent-workbench/shared";
+import {
+  AgentApiEndpoints, type AgentApiExecutionProfileResponse, type AgentApiReadCompactionSourceResponse,
+} from "@agent-workbench/shared/internal-contracts/agent-api";
 import {
   agentAttachmentStorageKey,
   agentAttachmentTempDir,
@@ -11,7 +14,7 @@ import {
 import { getWorkspace } from "../../workspaces/workspace.store.js";
 import { newSortableId } from "../../../utils/ids.js";
 import { commitCompactionMessageForTest, getMessageSessionHead } from "../agent-message.store.js";
-import { createAssistantFixture, createIntegrationFixture, createSession } from "./context-writeback.helpers.js";
+import { appendMessageFixture, createAssistantFixture, createIntegrationFixture, createSession } from "./context-writeback.helpers.js";
 import { injectJson } from "../testkit/agent-testkit.js";
 
 const PNG_BYTES = Buffer.from([
@@ -620,6 +623,7 @@ test("未认证附件请求优先返回 401，不探测可见性或不安全文�
 test("真实压缩后混合媒体合计超过 20 MiB 但每图合法仍进入 SDK", async (t: TestContext) => {
   const fixture = await createIntegrationFixture(t, { agentWorkerConcurrency: 0 });
   const session = await createSession(fixture.app, fixture.workspaceId);
+  appendMessageFixture({ fixture, sessionId: session.id, type: "user", text: "old prefix" });
   const userBytes = pngBytes(9 * 1024 * 1024);
   // This is one legal upload; historical tool media is not part of the upload's 20 MiB budget.
   const uploaded = await fixture.app.inject({ method: "POST", url: `/api/agent/sessions/${session.id}/messages`,
@@ -677,12 +681,25 @@ test("真实压缩后混合媒体合计超过 20 MiB 但每图合法仍进入 SD
       toolCallId: call.providerToolCallId, args: call.input,
     }, parentSessionId: session.id, signal: new AbortController().signal, promptContext: { messages: [], tools: [] } });
   }
-  const head = getMessageSessionHead(fixture.db, { workspaceId: fixture.workspaceId, sessionId: session.id })!;
+  const scope = { workspaceId: fixture.workspaceId, sessionId: session.id, runId };
+  const head = getMessageSessionHead(fixture.db, scope)!;
+  const sourceResponse = await injectJson(fixture.app, { method: AgentApiEndpoints.getCompactionSource.method,
+    url: AgentApiEndpoints.getCompactionSource.path, internalToken: fixture.internalToken,
+    payload: { ...scope, expected: { headMessageId: head.headMessageId, sessionRevision: head.revision } } });
+  assert.equal(sourceResponse.statusCode, 200, sourceResponse.body);
+  const source = sourceResponse.json<AgentApiReadCompactionSourceResponse>();
+  assert.ok(!("outcome" in source) && source.headMessageId);
+  const profileResponse = await injectJson(fixture.app, { method: AgentApiEndpoints.getExecutionProfile.method,
+    url: AgentApiEndpoints.getExecutionProfile.path, internalToken: fixture.internalToken, payload: scope });
+  assert.equal(profileResponse.statusCode, 200);
+  const projectionIdentity = primaryProjectionIdentity(profileResponse.json<AgentApiExecutionProfileResponse>());
   const commit = await injectJson(fixture.app, { method: AgentApiEndpoints.commitCompactionWithTerminalIntent.method,
     url: AgentApiEndpoints.commitCompactionWithTerminalIntent.path, internalToken: fixture.internalToken,
-    payload: { workspaceId: fixture.workspaceId, sessionId: session.id, runId,
+    payload: { ...scope,
       messageId: newSortableId("msg"), textPartId: newSortableId("part"),
       expectedHeadMessageId: head.headMessageId, expectedRevision: head.revision,
+      candidate: { cutoffMessageId: source.headMessageId, contextRootMessageId: source.contextRootMessageId,
+        historyEpoch: source.historyEpoch, projectionIdentity },
       retainedFromMessageId: messageId, summaryText: "summary", createdAt: Date.now() } });
   assert.equal(commit.statusCode, 200, commit.body);
   assert.equal(commit.json().result, "updated");

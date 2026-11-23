@@ -1,3 +1,4 @@
+import { Value } from "@sinclair/typebox/value";
 import { AgentQueueApiEndpoints, AgentApiPrepareInteractiveInputRequestSchema, AgentApiPrepareInteractiveInputResponseSchema, type AgentApiPrepareInteractiveInputRequest, AgentApiInjectInteractiveInputRequestSchema, AgentApiInjectInteractiveInputResponseSchema, type AgentApiInjectInteractiveInputRequest, AgentApiCompleteInteractiveAssistantRequestSchema, AgentApiCompleteInteractiveAssistantResponseSchema, type AgentApiCompleteInteractiveAssistantRequest } from "@agent-workbench/shared/internal-contracts/agent-api";
 import { queueValidatorCompiler } from "../message-queue/message-queue.routes.js";
 import { Type } from "@sinclair/typebox";
@@ -70,7 +71,7 @@ import {
   AgentApiMessagesContextRequestSchema,
   AgentApiMessagesContextResponseSchema,
   AgentApiCompactionSourceRequestSchema,
-  AgentApiCompactionSourceResponseSchema,
+  AgentApiReadCompactionSourceResponseSchema,
   AGENT_API_COMPACTION_SOURCE_REQUEST_KEYS,
   AgentApiPromptContextRequestSchema,
   AgentApiPromptContextResponseSchema,
@@ -121,6 +122,7 @@ const AGENT_API_COMPACTION_WITH_TERMINAL_INTENT_REQUEST_KEYS = new Set([
   "expectedHeadMessageId",
   "expectedRevision",
   "retainedFromMessageId",
+  "candidate",
   "summaryText",
   "intent",
   "createdAt",
@@ -214,6 +216,10 @@ export async function registerAgentWorkerRoutes(
     },
     preValidation: (req, _reply, done) => {
       assertOnlyAllowedBodyKeys(req, AGENT_API_COMPACTION_WITH_TERMINAL_INTENT_REQUEST_KEYS);
+      if ((req.body as AgentApiCommitCompactionWithTerminalIntentRequest | undefined)?.candidate !== undefined
+        && !Value.Check(AgentApiCommitCompactionWithTerminalIntentRequestSchema, req.body)) {
+        throw new HttpError(400, "invalid frozen compaction commit request");
+      }
       done();
     },
     handler: async (req) => {
@@ -249,7 +255,7 @@ export async function registerAgentWorkerRoutes(
       tags: ["agent"],
       body: AgentApiCompactionSourceRequestSchema,
       response: {
-        200: AgentApiCompactionSourceResponseSchema,
+        200: AgentApiReadCompactionSourceResponseSchema,
         400: ErrorResponseSchema,
         401: ErrorResponseSchema,
         404: ErrorResponseSchema,
@@ -257,6 +263,10 @@ export async function registerAgentWorkerRoutes(
     },
     preValidation: (req, _reply, done) => {
       assertOnlyAllowedBodyKeys(req, new Set(AGENT_API_COMPACTION_SOURCE_REQUEST_KEYS));
+      if ((req.body as AgentApiCompactionSourceRequest | undefined)?.expected !== undefined
+        && !Value.Check(AgentApiCompactionSourceRequestSchema, req.body)) {
+        throw new HttpError(400, "invalid compaction source coordinates");
+      }
       done();
     },
     handler: async (req) => {

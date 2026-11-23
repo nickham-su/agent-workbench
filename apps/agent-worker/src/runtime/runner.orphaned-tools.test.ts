@@ -12,10 +12,10 @@ function pendingTool(id: string, status: "queued" | "running", toolName = "read"
 type Tool = ReturnType<typeof pendingTool>;
 type Context = ReturnType<typeof contextFor>;
 
-function contextFor(tools: Tool[], revision = 0) {
+function contextFor(tools: Tool[], revision = 0, headMessageId: string | null = null) {
   return {
     pendingTools: tools.map((tool) => ({ ...tool, args: { ...tool.args } })), tools: [],
-    headMessageId: null, sessionRevision: revision, system: "", messages: [],
+    headMessageId, sessionRevision: revision, system: "", messages: [],
     lastResponseTotalTokens: null, uiLocale: null, workspaceRepoNames: [], externalSkills: [],
   };
 }
@@ -223,15 +223,19 @@ test("processRun: paused pending tools skip orphan confirmation and terminal sel
   assert.deepEqual(harness.terminal, []);
 });
 
-test("processRun: pending tools refreshed after proactive compaction use the same orphan guard", async () => {
+test("processRun: pending tools discovered after a stale compaction freeze use the same orphan guard", async () => {
   const harness = createHarness([pendingTool("orphan", "running")], {
-    getContext(call, context) { return call <= 2 ? contextFor([]) : context; },
+    getContext(call, context) { return { ...(call <= 2 ? contextFor([]) : context), headMessageId: "original-head" }; },
   });
   (harness.runner as any).runModelStep = async () => ({ aborted: false, toolCallCount: 1, responseTotalTokens: 80_000 });
   (harness.runner as any).shouldAutoCompact = () => true;
-  (harness.runner as any).executeCompaction = async () => ({ kind: "skipped", reason: "no_prefix" });
+  let freezes = 0;
+  Object.assign(harness.apiClient, {
+    async getCompactionSource() { freezes++; return { outcome: "stale" }; },
+  });
   await harness.process();
-  assert.equal(harness.promptCalls, 4);
+  assert.equal(freezes, 1);
+  assert.equal(harness.promptCalls, 5);
   assert.equal(harness.terminal[0]?.status, "failed");
   assert.equal(harness.modelCalls, 0);
   assert.deepEqual(harness.providerCalls, []);

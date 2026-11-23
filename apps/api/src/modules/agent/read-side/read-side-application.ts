@@ -98,7 +98,7 @@ export class ReadSideApplication<ExecutionProfileResponse, MessagesContextRespon
 
   private requireSession(input: { workspaceId: string; sessionId: string }) {
     const session = this.dependencies.findSession(input.sessionId);
-    if (!session) throw new HttpError(404, "session not found");
+    if (!session) throw new HttpError(404, "session not found", "SESSION_NOT_FOUND");
     if (session.workspaceId !== input.workspaceId) throw new HttpError(400, "workspaceId mismatch");
     return session;
   }

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import type { AgentApiCreateStreamingAssistantRequest } from "@agent-workbench/shared/internal-contracts/agent-api";
 import { AgentRunner } from "./runner.js";
 
 const profile = (npm = "@ai-sdk/anthropic", retries = 0) => ({
@@ -9,7 +10,7 @@ const profile = (npm = "@ai-sdk/anthropic", retries = 0) => ({
   runtime: { modelIdleTimeoutMs: 0, modelTotalTimeoutMs: 0, modelRequestMaxRetries: retries, modelRequestRetryBackoffMaxMs: 1 },
 });
 const run = { workspaceId: "ws", sessionId: "session", runId: "run", workspacePath: process.cwd(), workspaceRepoDirNames: [], inputText: "hello" };
-const context = (messages: unknown[] = []) => ({ pendingTools: [], tools: [], headMessageId: null, sessionRevision: 0,
+const context = (messages: unknown[] = []) => ({ pendingTools: [], tools: [], headMessageId: null, sessionRevision: 0, historyEpoch: 0,
   system: "", messages, providerReplay: [{ assistantOrdinal: 1, assistantProvenance: null, parts: [] }],
   lastResponseTotalTokens: null, uiLocale: null, workspaceRepoNames: [], externalSkills: [] });
 const step = (runner: AgentRunner, npm: string, retries = 0, messages: unknown[] = []) => (runner as any).runModelStep({
@@ -26,7 +27,6 @@ function api() {
     async completeTerminalAssistant() { completed++; return { result: "updated" }; },
     async completeAssistant(request: { executions: unknown[] }) { completed++; executions += request.executions.length; return { result: "updated" }; },
     async updateRunNotice() { return { result: "updated" }; },
-    async replaceStreamingAssistant() { return { result: "updated" }; },
     async getPluginRuntimeSnapshots() { return { plugins: [] }; },
   };
 }
@@ -65,8 +65,29 @@ test("switching Providers never sends an unrecoverable legacy placeholder, with 
 test("retry records each network Attempt using its immutable attempt number", async () => {
   const events: Array<{ type: string; modelCallId: string; attemptNo: number; status: string }> = [];
   const retryDelays: number[] = [];
+  const afterDiscard = { ...context(), sessionRevision: 2 };
+  const begins: AgentApiCreateStreamingAssistantRequest[] = [];
+  const discards: string[] = [];
+  let rereads = 0;
   let calls = 0;
-  const runner = new AgentRunner(api() as any, { async listTools() { return []; } } as any,
+  const backend = {
+    ...api(),
+    async createStreamingAssistant(request: AgentApiCreateStreamingAssistantRequest) {
+      begins.push(request);
+      return { result: "created" };
+    },
+    async discardStreamingAssistant({ messageId }: { messageId: string }) {
+      assert.equal(messageId, begins[0]?.messageId);
+      discards.push(messageId);
+      return { result: "updated" };
+    },
+    async getPromptContext() {
+      assert.equal(discards.length, 1, "retry reads after discarding the failed Assistant");
+      rereads++;
+      return afterDiscard;
+    },
+  };
+  const runner = new AgentRunner(backend as any, { async listTools() { return []; } } as any,
     { info() {}, warn() {}, error() {} }, 1, {
       modelRetrySleep: async (ms, signal) => {
         assert.ok(signal instanceof AbortSignal);
@@ -88,6 +109,10 @@ test("retry records each network Attempt using its immutable attempt number", as
   assert.deepEqual(retryDelays, [2_000]);
   assert.equal(result.hasVisibleText, true);
   assert.equal(calls, 2);
+  assert.equal(rereads, 1);
+  assert.equal(begins.length, 2);
+  assert.notEqual(begins[0]!.messageId, begins[1]!.messageId);
+  assert.deepEqual(begins[1]!.retry, { expectedHeadMessageId: afterDiscard.headMessageId, expectedRevision: afterDiscard.sessionRevision });
   assert.deepEqual(events.map((event) => [event.type, event.attemptNo, event.status]), [
     ["model_invoked", 1, "running"], ["model_finished", 1, "failed"],
     ["model_invoked", 2, "running"], ["model_finished", 2, "completed"],

@@ -20,7 +20,8 @@ function fixture(errors: unknown[], partial = false) {
     async flushAssistantParts() { return { result: "updated" }; },
     async completeTerminalAssistant() { return { result: "updated" }; },
     async completeAssistant() { return { result: "updated" }; },
-    async replaceStreamingAssistant(input: Notice) { replacements.push(input); return { result: "updated" }; },
+    async discardStreamingAssistant() { return { result: "updated" }; },
+    async getPromptContext() { return { pendingTools: [], tools: [], headMessageId: null, sessionRevision: 0, system: "", messages: [] }; },
     async updateRunNotice(input: Notice) { notices.push(input); return { result: "updated" }; },
   } as unknown as ConstructorParameters<typeof AgentRunner>[0], {} as ConstructorParameters<typeof AgentRunner>[1],
   { info() {}, warn() {}, error() {} }, 1, {
@@ -65,11 +66,11 @@ test("零次重试也发布最终响应体详情，保持原始失败与无重�
   assert.equal(state.notices[0]!.nextRetryAt, null);
 });
 
-for (const partial of [false, true]) test(`重试详情覆盖${partial ? "部分输出替换" : "无输出通知"}链路并在恢复输出时清理`, async () => {
+for (const partial of [false, true]) test(`重试详情覆盖${partial ? "部分输出撤下" : "无输出通知"}链路并在恢复输出时清理`, async () => {
   const state = fixture([httpError("service busy")], partial);
   await state.invoke(1);
   assert.equal(state.calls, 2);
-  const retry = partial ? state.replacements[0]! : state.notices[0]!;
+  const retry = state.notices[0]!;
   assert.equal(retry.modelRequestError!.responseBody, "service busy");
   assert.notEqual(retry.nextRetryAt, null);
   assert.equal(state.notices.at(-1)!.runNoticeText, "");

@@ -14,6 +14,7 @@ function baseContext(): PromptContext {
     tools: [],
     headMessageId: null,
     sessionRevision: 0,
+    historyEpoch: 0,
     system: "",
     messages: [],
     lastResponseTotalTokens: null,
@@ -126,6 +127,7 @@ test("subtask provider 父 abort 后不再额外 complete child cancelled", asyn
       return {
         headMessageId: null,
         sessionRevision: 0,
+        historyEpoch: 0,
         system: "",
         messages: [],
       };
@@ -212,6 +214,7 @@ test("subtask provider 复用 running child 时轮询而不重复执行", async 
       return {
         headMessageId: null,
         sessionRevision: 0,
+        historyEpoch: 0,
         system: "",
         messages: [],
       };
@@ -288,6 +291,7 @@ test("subtask provider 复用 terminal child 时直接读取结果", async () =>
       return {
         headMessageId: null,
         sessionRevision: 0,
+        historyEpoch: 0,
         system: "",
         messages: [],
       };
@@ -370,6 +374,7 @@ test("subtask provider reused child 等待超时只结束当前等待，不修�
         return {
           headMessageId: null,
           sessionRevision: 0,
+          historyEpoch: 0,
           system: "",
           messages: [],
         };
@@ -450,6 +455,7 @@ test("subtask provider 保留 API 深度拒绝的 409 错误文本", async () =>
         return {
           headMessageId: null,
           sessionRevision: 0,
+          historyEpoch: 0,
           system: "",
           messages: [],
         };

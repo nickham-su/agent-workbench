@@ -9,6 +9,8 @@ import {
   appendMessage,
   commitCompactionMessageForTest,
   createMessageRunRecord,
+  convergeRunTerminal,
+  persistRunTerminalIntent,
   createMessageSession,
   forkMessageSession,
   startMessageRun,
@@ -106,18 +108,18 @@ function createPendingFixture(): Fixture {
   return fixture;
 }
 
-function appendPendingAssistant(db: Database.Database, id: string, parts: MessagePart[], executionIds: string[]) {
-  append(db, { id, type: "assistant", originRunId: "run", parts });
+function appendPendingAssistant(db: Database.Database, id: string, parts: MessagePart[], executionIds: string[], runId = "run") {
+  append(db, { id, type: "assistant", originRunId: runId, parts });
   const calls = parts.filter((part) => part.type === "tool_call");
   assert.equal(executionIds.length, calls.length);
   const insert = db.prepare(`
     insert into agent_tool_execution (
       id, call_part_id, origin_session_id, origin_run_id, status, result_truncated,
       updated_revision, created_at, updated_at
-    ) values (?, ?, 'session', 'run', 'queued', 0, ?, 50, 50)
+    ) values (?, ?, 'session', ?, 'queued', 0, ?, 50, 50)
   `);
   for (const [index, call] of calls.entries()) {
-    insert.run(executionIds[index], call.id, head(db).revision);
+    insert.run(executionIds[index], call.id, runId, head(db).revision);
   }
 }
 
@@ -207,6 +209,38 @@ test("Resolver separates the full Timeline chain from model context and preserve
     ["after-summary-text"],
   );
   assert.equal(resolved.providerReplayByPartId.get("after-summary-text")?.item.type, "text");
+});
+
+test("retained tail projects an appended Run's whole tool block after the current summary, in physical order", () => {
+  const { db, resolver } = createPendingFixture();
+  function compact(id: string, createdAt: number) {
+    const current = head(db);
+    return commitCompactionMessageForTest(db, { id, workspaceId: "ws", sessionId: "session", expectedHeadMessageId: current.headMessageId,
+      expectedRevision: current.revision, textPartId: `${id}-text`, text: id, retainedFromMessageId: "user", createdAt });
+  }
+  compact("old-summary", 10);
+  const session = { workspaceId: "ws", sessionId: "session" };
+  persistRunTerminalIntent(db, { ...session, runId: "run", status: "completed", code: "run_completed", detail: null, updatedAt: 11 });
+  convergeRunTerminal(db, { ...session, runId: "run", updatedAt: 12 });
+  append(db, { id: "later-user", text: "later Run input" });
+  createMessageRunRecord(db, { ...session, runId: "later-run", triggerMessageId: "later-user", agentId: "agent",
+    providerId: "provider", modelId: "model", status: "running", createdAt: 13 });
+  startMessageRun(db, { ...session, runId: "later-run", updatedAt: 13 });
+  appendPendingAssistant(db, "tool-assistant", [toolCall("a", 0, "bash"), toolCall("b", 1, "todolist")], ["second-id", "first-id"], "later-run");
+  db.prepare("update agent_tool_execution set status = 'completed', result_preview = call_part_id").run();
+  const summary = compact("current-summary", 20);
+  assert.equal(summary.previousMessageId, "tool-assistant");
+  append(db, { id: "new-message", text: "after summary" });
+
+  const resolved = resolver.resolve({ workspaceId: "ws", sessionId: "session" });
+  assert.deepEqual(resolved.blocks.map((block) => block.sourceMessageId),
+    ["current-summary", "user", "later-user", "tool-assistant", "new-message"]);
+  const prompt = projectModelContextToPrompt({ workspaceId: "ws", triggerMessageId: "new-message", resolved, projector: new RuntimeTranscriptProjector() });
+  assert.deepEqual(prompt.messages.map((message) => message.role), ["system", "user", "user", "assistant", "tool", "user"]);
+  assert.deepEqual(prompt.messages[4]?.content, [
+    { type: "tool-result", toolCallId: "provider-a", toolName: "bash", output: { type: "text", value: "a" } },
+    { type: "tool-result", toolCallId: "provider-b", toolName: "todolist", output: { type: "text", value: "b" } },
+  ]);
 });
 
 test("Resolver skips runtime and failed history without a compaction root", () => {
@@ -397,6 +431,9 @@ test("Resolver keeps one deferred WAL snapshot when another connection advances 
       id: "before", workspaceId: "ws", sessionId: "session", expectedHeadMessageId: null, expectedRevision: 0,
       type: "user", status: "completed", parts: [{ id: "before-text", position: 0, type: "text", text: "before" }], createdAt: 2,
     });
+    const scope = { workspaceId: "ws", sessionId: "session", runId: "snapshot-run" };
+    createMessageRunRecord(reader, { ...scope, triggerMessageId: "before", agentId: "agent", providerId: "provider", modelId: "model", status: "running", createdAt: 2 });
+    startMessageRun(reader, { ...scope, updatedAt: 2 });
     class SnapshotResolver extends ModelContextResolver {
       private advanced = false;
       protected override onReadSnapshotEstablished() {
@@ -409,10 +446,14 @@ test("Resolver keeps one deferred WAL snapshot when another connection advances 
       }
     }
     const resolver = new SnapshotResolver(reader);
-    const snapshot = resolver.resolve({ workspaceId: "ws", sessionId: "session" });
+    const expected = { headMessageId: "before", sessionRevision: 1 };
+    const snapshot = resolver.resolveForCompaction({ ...scope, expected });
+    assert.ok(!("outcome" in snapshot));
+    assert.equal(snapshot.historyEpoch, 0);
     assert.equal(snapshot.headMessageId, "before");
     assert.equal(snapshot.sessionRevision, 1);
     assert.deepEqual(snapshot.blocks.map((block) => block.sourceMessageId), ["before"]);
+    assert.deepEqual(resolver.resolveForCompaction({ ...scope, expected }), { outcome: "stale" });
     const current = resolver.resolve({ workspaceId: "ws", sessionId: "session" });
     assert.equal(current.headMessageId, "after");
     assert.equal(current.sessionRevision, 2);

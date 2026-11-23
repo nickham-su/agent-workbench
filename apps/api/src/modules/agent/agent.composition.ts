@@ -40,6 +40,7 @@ import type {
   AgentApiResumeStreamingAssistantRequest,
   AgentApiReplaceStreamingAssistantRequest,
   AgentApiCommitCompactionWithTerminalIntentRequest,
+  AgentApiCompactionSourceRequest,
   AgentApiConfirmCompactionCommitRequest,
   AgentApiSubtaskPreforkPlanRequest,
   AgentApiSubtaskStartRequest,
@@ -155,9 +156,9 @@ import { SqliteSessionInteractionStore } from "./session/sqlite-session-interact
 import { SessionAgentModelApplication } from "./session/session-agent-model-application.js";
 import {
   appendStreamingAssistant,
-  commitCompactionMessageWithRunFence,
-  commitCompactionWithTerminalIntent,
-  hasCommittedCompactionArtifact,
+  commitRunCompaction,
+  CompactionCommitRejectedError,
+  confirmCompactionCommit,
   getMessage,
   completeAssistantWithExecutions,
   completeTerminalAssistantWithIntent,
@@ -1699,7 +1700,7 @@ function createReadQueryWritebackAssembly(assembly: {
     }>;
   }>;
   buildPromptContextMessagesForSession: (input: any) => Promise<any>;
-  getCompactionSource: (input: { workspaceId: string; sessionId: string; runId: string }) => unknown;
+  getCompactionSource: (input: AgentApiCompactionSourceRequest) => unknown;
   resolveUiLocaleForSessionContext: (input: any) => any;
   buildOneShotSystemPrompt: (input: any) => any;
   ensureWorkspace: (workspaceId: string) => unknown;
@@ -2406,6 +2407,7 @@ function createAgentApplications(
       if (err instanceof AgentStreamingAssistantReplayMismatchError) {
         throw new HttpError(409, err.message, err.code);
       }
+      if (err instanceof AgentMessageConflictError) throw conflictToHttpError(err);
       throw err;
     }
   }
@@ -2908,40 +2910,7 @@ function createAgentApplications(
 
   async function commitCompactionWithTerminalIntentFromWorker(params: AgentApiCommitCompactionWithTerminalIntentRequest) {
     try {
-      const run = getRunRecord(environment.db, params.runId);
-      const session = getMessageSessionById(environment.db, params.sessionId);
-      if (!run || !session || run.workspaceId !== params.workspaceId || run.sessionId !== params.sessionId) {
-        throw new HttpError(404, "run not found");
-      }
-      if (run.runKind === "manual_compaction") {
-        if (!params.intent
-          || params.intent.status !== "completed"
-          || params.intent.code !== "compaction_completed"
-          || params.intent.detail !== null) {
-          throw new HttpError(400, "manual compaction requires a terminal intent");
-        }
-      } else if (run.runKind === "user" || run.runKind === "subtask") {
-        if (params.intent) throw new HttpError(400, "artifact-only compaction must not include a terminal intent");
-      } else {
-        throw new HttpError(400, "run kind is not eligible to commit compaction");
-      }
-      const primaryProfile = params.retainedFromMessageId == null ? undefined : (() => {
-        const resolvedProfile = environment.resolveExecutionProfile({
-          surface: session.kind === "subtask" ? "subtask" : "user",
-          agentIdFromRun: run.agentId,
-          workspaceEnablement: environment.getWorkspaceEnabledAgentIds(params.workspaceId),
-          providerIdFromRun: run.providerId,
-          modelIdFromRun: run.modelId,
-        });
-        return {
-          provider: { id: resolvedProfile.provider.id, npm: resolvedProfile.provider.npm },
-          model: {
-            id: resolvedProfile.model.id,
-            ...(resolvedProfile.model.providerModelId == null ? {} : { providerModelId: resolvedProfile.model.providerModelId }),
-          },
-        } satisfies PrimaryProjectionProfile;
-      })();
-      const input = {
+      const message = commitRunCompaction(environment.db, {
         id: params.messageId,
         workspaceId: params.workspaceId,
         sessionId: params.sessionId,
@@ -2952,20 +2921,29 @@ function createAgentApplications(
         textPartId: params.textPartId,
         text: params.summaryText.trim(),
         createdAt: params.createdAt,
-        ...(primaryProfile == null ? {} : { primaryProfile }),
-      };
-      if (run.runKind === "manual_compaction") {
-        const message = commitCompactionWithTerminalIntent(environment.db, input);
-        return { result: "updated" as const, summaryMessageId: message.id };
-      }
-      const message = commitCompactionMessageWithRunFence(environment.db, input);
-      return message
-        ? { result: "updated" as const, summaryMessageId: message.id }
-        : { result: "ignored" as const, summaryMessageId: null };
+        candidate: params.candidate,
+        manual: params.intent != null,
+      }, (run, session): PrimaryProjectionProfile => environment.resolveExecutionProfile({
+        surface: session.kind === "subtask" ? "subtask" : "user",
+        agentIdFromRun: run.agentId,
+        workspaceEnablement: environment.getWorkspaceEnabledAgentIds(params.workspaceId),
+        providerIdFromRun: run.providerId,
+        modelIdFromRun: run.modelId,
+      }));
+      return { result: "updated" as const, summaryMessageId: message.id };
     } catch (error) {
-      if (error instanceof AgentMessageConflictError) throw conflictToHttpError(error);
-      if (error instanceof Error && error.message === "compaction replay conflicts with persisted result") {
-        throw new HttpError(409, "compaction replay conflicts with persisted result", "compaction_conflict");
+      if (error instanceof AgentMessageConflictError) {
+        if (params.candidate) return { result: "coordinates_changed" as const, summaryMessageId: null };
+        throw conflictToHttpError(error);
+      }
+      if (error instanceof CompactionCommitRejectedError) {
+        if (error.reason === "replay_conflict") {
+          throw new HttpError(409, "compaction replay conflicts with persisted result", "compaction_conflict");
+        }
+        if (!params.candidate && !params.intent && error.reason === "run_fence_lost") {
+          return { result: "ignored" as const, summaryMessageId: null };
+        }
+        return { result: error.reason, summaryMessageId: null };
       }
       if (error instanceof RetainedAnchorValidationError) {
         throw new HttpError(409, "retained compaction anchor is no longer valid", "retained_anchor_invalid");
@@ -2975,9 +2953,7 @@ function createAgentApplications(
   }
 
   async function confirmCompactionCommitFromWorker(params: AgentApiConfirmCompactionCommitRequest) {
-    return {
-      outcome: hasCommittedCompactionArtifact(environment.db, params) ? "committed" as const : "not_committed" as const,
-    };
+    return { outcome: confirmCompactionCommit(environment.db, params) };
   }
 
   function toCompactionSourceResponse(resolved: ReturnType<ModelContextResolver["resolve"]>) {
@@ -3011,6 +2987,7 @@ function createAgentApplications(
       headMessageId: resolved.headMessageId,
       contextRootMessageId: resolved.contextRootMessageId,
       sessionRevision: resolved.sessionRevision,
+      historyEpoch: resolved.historyEpoch,
       uiLocale: resolved.run.uiLocale,
       oneShotSystem: buildOneShotSystemPrompt({ uiLocale: null }),
       pendingBoundary,
@@ -3049,6 +3026,7 @@ function createAgentApplications(
     return {
       headMessageId: source.headMessageId,
       sessionRevision: source.sessionRevision,
+      historyEpoch: source.historyEpoch,
       run: source.run,
       pendingTools: source.pendingTools,
       lastResponseTotalTokens: source.lastResponseTotalTokens,
@@ -3081,8 +3059,9 @@ function createAgentApplications(
     };
   }
 
-  function getCompactionSource(params: { workspaceId: string; sessionId: string; runId: string }) {
-    return toCompactionSourceResponse(modelContextResolver.resolve(params));
+  function getCompactionSource(params: AgentApiCompactionSourceRequest) {
+    const source = modelContextResolver.resolveForCompaction(params);
+    return "outcome" in source ? source : toCompactionSourceResponse(source);
   }
 
   function resolveUiLocaleForSessionContext(params: {

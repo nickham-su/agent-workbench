@@ -3,6 +3,7 @@ import type { ExecutionProfile } from "../apiClient.js";
 import {
   hasPrimaryBlockVisibleProjection,
   isOfficialOpenAiResponsesPrimaryProfile,
+  primaryProjectionAdapterIdentity,
   isPrimaryReplayCompatible,
   type PrimaryReplayProjectionDescriptor,
 } from "@agent-workbench/shared";
@@ -184,9 +185,7 @@ export function materializePrimaryBlocks(input: { source: CompactionSource; prof
 }
 
 export function primaryMaterializerAdapterIdentity(profile: ExecutionProfile) {
-  return isOfficialOpenAiResponsesPrimaryProfile(profile)
-    ? `${profile.provider.npm}:responses`
-    : `${profile.provider.npm}:default`;
+  return primaryProjectionAdapterIdentity(profile);
 }
 
 export function canProfileStartRetainedTailAtAssistant(profile: ExecutionProfile) {

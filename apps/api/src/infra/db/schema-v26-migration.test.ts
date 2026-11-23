@@ -26,7 +26,7 @@ function releasedV26() {
   return db;
 }
 function data(db:Database.Database) {
-  return ["agent_session","agent_message","agent_run","agent_attachment_publication_intent","agent_user_message_receipt"].map(table=>({table,rows:(db.prepare(`select * from ${table} order by rowid`).all() as Record<string,unknown>[]).map(({target_run_id:_added,confirmation_state:_state,confirmed_at:_confirmed,confirmation_source:_source,confirmed_by_assistant_id:_assistant,abandoned_at:_abandoned,...row})=>row)}));
+  return ["agent_session","agent_message","agent_run","agent_attachment_publication_intent","agent_user_message_receipt"].map(table=>({table,rows:(db.prepare(`select * from ${table} order by rowid`).all() as Record<string,unknown>[]).map(({target_run_id:_added,confirmation_state:_state,confirmed_at:_confirmed,confirmation_source:_source,confirmed_by_assistant_id:_assistant,abandoned_at:_abandoned,history_epoch:_epoch,compaction_commit_fingerprint:_fingerprint,...row})=>row)}));
 }
 
 test("v26 upgrades in place, dropping queue modes and input states but retaining history, dedup tombstones and attachment ledger",()=>{

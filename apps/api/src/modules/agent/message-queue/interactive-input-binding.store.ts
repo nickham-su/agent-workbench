@@ -131,8 +131,13 @@ export function replaceInteractiveAssistantBinding(db: Db, input: InteractiveSco
     if (session.revision !== binding.inputRevision + 1) throw conflict("Recovery input revision changed");
   }
   if (old.state !== "active") throw conflict("Original input binding is not active");
-  db.prepare("update agent_queue_input_binding set state='superseded' where assistant_message_id=? and state='active'").run(input.oldMessageId);
+  supersedeInteractiveAssistantBinding(db, input.oldMessageId);
   insertBinding(db, { ...input, messageId: input.newMessageId }, binding, input.oldMessageId);
+}
+
+/** The caller has already fenced the message and its Run in the same transaction. */
+export function supersedeInteractiveAssistantBinding(db: Db, messageId: string) {
+  db.prepare("update agent_queue_input_binding set state='superseded' where assistant_message_id=? and state='active'").run(messageId);
 }
 
 export function claimInteractiveAssistantBinding(db: Db, input: InteractiveScope & { messageId: string; inputBinding?: AgentInteractiveInputBinding; source: InputBindingSource }): boolean {

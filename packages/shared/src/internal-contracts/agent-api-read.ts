@@ -112,8 +112,14 @@ export const AgentApiPromptContextRequestSchema = Type.Object(AgentApiReadRunReq
 export type AgentApiPromptContextRequest = Static<typeof AgentApiPromptContextRequestSchema>;
 
 /** Provider-neutral, single-snapshot logical source for compaction work. */
-export const AGENT_API_COMPACTION_SOURCE_REQUEST_KEYS = ["workspaceId", "sessionId", "runId"] as const;
-export const AgentApiCompactionSourceRequestSchema = Type.Object(AgentApiReadRunRequestFields, { additionalProperties: false });
+export const AGENT_API_COMPACTION_SOURCE_REQUEST_KEYS = ["workspaceId", "sessionId", "runId", "expected"] as const;
+export const AgentApiCompactionSourceRequestSchema = Type.Object({
+  ...AgentApiReadRunRequestFields,
+  expected: Type.Optional(Type.Object({
+    headMessageId: Type.Union([Type.String({ minLength: 1 }), Type.Null()]),
+    sessionRevision: Type.Integer({ minimum: 0 }),
+  }, { additionalProperties: false })),
+}, { additionalProperties: false });
 export type AgentApiCompactionSourceRequest = Static<typeof AgentApiCompactionSourceRequestSchema>;
 
 /** Compaction source never exposes artifact paths or unbounded structured tool results. */
@@ -187,12 +193,19 @@ export const AgentApiCompactionSourceResponseSchema = Type.Object({
   headMessageId: Type.Union([Type.String({ minLength: 1 }), Type.Null()]),
   contextRootMessageId: Type.Union([Type.String({ minLength: 1 }), Type.Null()]),
   sessionRevision: Type.Integer({ minimum: 0 }),
+  historyEpoch: Type.Integer({ minimum: 0 }),
   uiLocale: Type.Union([AgentUiLocaleSchema, Type.Null()]),
   oneShotSystem: Type.String(),
   blocks: Type.Array(AgentApiResolvedContextBlockSchema),
   pendingBoundary: AgentApiCompactionPendingBoundarySchema,
 }, { additionalProperties: false });
 export type AgentApiCompactionSourceResponse = Static<typeof AgentApiCompactionSourceResponseSchema>;
+
+export const AgentApiReadCompactionSourceResponseSchema = Type.Union([
+  AgentApiCompactionSourceResponseSchema,
+  Type.Object({ outcome: Type.Union([Type.Literal("stale"), Type.Literal("not_closed")]) }, { additionalProperties: false }),
+]);
+export type AgentApiReadCompactionSourceResponse = Static<typeof AgentApiReadCompactionSourceResponseSchema>;
 
 const AgentApiPromptTextPartSchema = Type.Object({
   type: Type.Literal("text"),
@@ -286,6 +299,7 @@ export const AgentApiPromptContextResponseSchema = Type.Object({
   interactiveInput: Type.Optional(AgentEffectiveInputPolicySchema),
   headMessageId: Type.Union([Type.String({ minLength: 1 }), Type.Null()]),
   sessionRevision: Type.Integer({ minimum: 0 }),
+  historyEpoch: Type.Integer({ minimum: 0 }),
   system: Type.String(),
   workspaceRepoNames: Type.Array(GitRepoNameSchema),
   messages: Type.Array(AgentApiPromptMessageSchema),

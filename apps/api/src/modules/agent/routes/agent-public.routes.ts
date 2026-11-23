@@ -9,7 +9,7 @@ import {
 import { createReadStream } from "node:fs";
 import { Type } from "@sinclair/typebox";
 import { Value } from "@sinclair/typebox/value";
-import type { FastifyInstance, FastifyRequest } from "fastify";
+import type { FastifyInstance } from "fastify";
 import {
   AgentCancelSessionRequestSchema,
   AgentCreateSessionRequestSchema,
@@ -89,6 +89,7 @@ import {
   AGENT_PRIMARY_SESSION_CREATE_BODY_KEYS,
   AGENT_PRIMARY_SESSION_FORK_BODY_KEYS,
   AGENT_SESSION_TITLE_UPDATE_BODY_KEYS,
+  assertStrictRunStatusRequest,
 } from "./agent-route-auth.js";
 
 function contentTypeBase(value: unknown) {
@@ -120,25 +121,6 @@ async function handleCompactRequest(
     body,
     runtime: dependencies.runtime,
   });
-}
-
-function assertStrictRunStatusRequest(req: FastifyRequest) {
-  const rawQuery = req.raw.url?.split("?", 2)[1] ?? "";
-  const query = new URLSearchParams(rawQuery);
-  if (
-    [...query.keys()].some((key) => key !== "workspaceId")
-    || query.getAll("workspaceId").length !== 1
-    || !query.get("workspaceId")?.trim()
-  ) {
-    throw new HttpError(400, "invalid run status query", "AGENT_RUN_STATUS_QUERY_INVALID");
-  }
-  const { sessionId, runId } = req.params as { sessionId?: unknown; runId?: unknown };
-  if (
-    typeof sessionId !== "string" || sessionId.trim().length === 0
-    || typeof runId !== "string" || runId.trim().length === 0
-  ) {
-    throw new HttpError(400, "invalid run status path", "AGENT_RUN_STATUS_PATH_INVALID");
-  }
 }
 
 export async function registerAgentPublicRoutes(

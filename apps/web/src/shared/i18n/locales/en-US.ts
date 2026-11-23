@@ -356,6 +356,8 @@ export default {
       compaction_no_progress: "Compaction would not make useful progress",
       compaction_oversized_tail: "The recent context is too large to retain safely",
       compaction_media_requires_resend: "Compaction requires the media to be sent again",
+      compaction_background_in_progress: "No compaction performed: background compaction is still in progress",
+      compaction_background_incompatible: "No compaction performed: the background summary is incompatible with the current settings",
       compaction_pending_tools: "Wait for pending tools to finish before compacting",
       compaction_failed: "Context compaction failed",
       compaction_provider_unavailable: "The summary model is temporarily unavailable; try again later",
