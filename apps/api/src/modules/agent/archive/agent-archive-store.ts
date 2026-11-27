@@ -1,7 +1,8 @@
 import { HttpError } from "../../../app/errors.js";
 import type { Db } from "../../../infra/db/db.js";
+import { toArchiveMatchQuery } from "./agent-archive-index.js";
 
-const ELIGIBLE_MESSAGE_TYPES = new Set(["user", "assistant", "system", "compaction"]);
+export { indexEligibleCompletedTextParts, rebuildArchivedTextFts } from "./agent-archive-index.js";
 
 type ArchiveCursor = {
   workspaceId: string;
@@ -19,7 +20,6 @@ type ArchiveRow = {
   messageDepth: number;
   partPosition: number;
   text: string;
-  excerpt?: string;
 };
 
 export type AgentArchiveEntry = {
@@ -126,35 +126,9 @@ function toPage(fetchedRows: ArchiveRow[], limit: number, order: "oldest" | "new
   const next = hasMore ? rows.at(-1) : null;
   const items = order === "oldest" ? [...rows].reverse() : rows;
   return {
-    items: items.map((row) => ({ partId: row.partId, messageId: row.messageId, messageDepth: Number(row.messageDepth), partPosition: Number(row.partPosition), text: row.text, ...(row.excerpt ? { excerpt: row.excerpt } : {}) })),
+    items: items.map((row) => ({ partId: row.partId, messageId: row.messageId, messageDepth: Number(row.messageDepth), partPosition: Number(row.partPosition), text: row.text })),
     nextCursor: next ? encodeCursor({ ...cursorParams, messageId: next.messageId, messageDepth: Number(next.messageDepth), partId: next.partId, partPosition: Number(next.partPosition) }) : null,
   };
-}
-
-/** 在调用方已有的 completed 事务内维护 FTS/map；不能单独提交。 */
-export function indexEligibleCompletedTextParts(db: Db, messageId: string, createdAt: number) {
-  const message = db.prepare("select type, status from agent_message where id = ?").get(messageId) as { type: string; status: string } | undefined;
-  if (!message || message.status !== "completed" || !ELIGIBLE_MESSAGE_TYPES.has(message.type)) return;
-  const parts = db.prepare("select id, text, position from agent_message_part where message_id = ? and type = 'text' order by position, id").all(messageId) as Array<{ id: string; text: string; position: number }>;
-  const depth = (db.prepare("select depth from agent_message where id = ?").get(messageId) as { depth: number }).depth;
-  const find = db.prepare("select fts_rowid as ftsRowid from agent_text_part_fts_map where part_id = ?");
-  const insertFts = db.prepare("insert into agent_archived_text_fts (text, message_depth, part_position) values (?, ?, ?)");
-  const insertMap = db.prepare("insert into agent_text_part_fts_map (part_id, fts_rowid, created_at) values (?, ?, ?)");
-  for (const part of parts) {
-    if (find.get(part.id)) continue;
-    const result = insertFts.run(part.text, depth, part.position);
-    insertMap.run(part.id, Number(result.lastInsertRowid), createdAt);
-  }
-}
-
-/** 仅用于维护/升级；入口自身原子，失败时保留原有 FTS/map。 */
-export function rebuildArchivedTextFts(db: Db, createdAt: number) {
-  return db.transaction(() => {
-    db.prepare("delete from agent_text_part_fts_map").run();
-    db.prepare("delete from agent_archived_text_fts").run();
-    const messages = db.prepare(`select id from agent_message where status = 'completed' and type in ('user','assistant','system','compaction') order by created_at, id`).all() as Array<{ id: string }>;
-    for (const message of messages) indexEligibleCompletedTextParts(db, message.id, createdAt);
-  })();
 }
 
 export function archiveRead(db: Db, input: { workspaceId: string; sessionId: string; cursor?: string; limit?: number }): AgentArchivePage {
@@ -181,23 +155,20 @@ export function archiveRead(db: Db, input: { workspaceId: string; sessionId: str
 
 function normalizeArchiveSearchQuery(rawQuery: string) {
   const query = rawQuery.trim();
-  // SQLite bindings reject NUL text. 这是调用参数问题，而不是数据库/FTS 故障。
-  if (query.includes("\0")) {
+  // 空白或 NUL 是调用参数问题，而不是数据库/FTS 故障。
+  if (!query || query.includes("\0")) {
     throw new HttpError(400, "archive search query is invalid", "AGENT_ARCHIVE_QUERY_INVALID");
   }
   return query;
 }
 
-function toSafeTrigramMatchQuery(query: string) {
-  return `"${query.replaceAll('"', '""')}"`;
-}
-
 export function archiveSearch(db: Db, input: { workspaceId: string; sessionId: string; query: string; cursor?: string; limit?: number }): AgentArchivePage {
   const query = normalizeArchiveSearchQuery(input.query);
-  if ([...query].length < 3) throw new HttpError(400, "archive search query must contain at least 3 characters", "AGENT_ARCHIVE_QUERY_TOO_SHORT");
   const boundary = getArchiveBoundary(db, input.workspaceId, input.sessionId);
   if (!boundary?.archiveHeadMessageId) return { items: [], nextCursor: null };
   const cursor = validateCursor(db, { ...input, boundary, cursor: decodeCursor(input.cursor) });
+  const matchQuery = toArchiveMatchQuery(query);
+  if (!matchQuery) return { items: [], nextCursor: null };
   const keyset = keysetWhere(cursor);
   const limit = Math.min(Math.max(Math.floor(input.limit ?? 50), 1), 200);
   const fetchLimit = limit + 1;
@@ -207,8 +178,7 @@ export function archiveSearch(db: Db, input: { workspaceId: string; sessionId: s
       union all
       select parent.id, parent.previous_message_id from agent_message parent join lineage child on parent.id = child.previous_message_id
     )
-    select map.part_id as partId, message.id as messageId, message.depth as messageDepth, part.position as partPosition, part.text as text,
-      snippet(agent_archived_text_fts, 0, '[', ']', ' … ', 24) as excerpt
+    select map.part_id as partId, message.id as messageId, message.depth as messageDepth, part.position as partPosition, part.text as text
     from agent_archived_text_fts
     join agent_text_part_fts_map map on map.fts_rowid = agent_archived_text_fts.rowid
     join agent_message_part part on part.id = map.part_id
@@ -218,6 +188,6 @@ export function archiveSearch(db: Db, input: { workspaceId: string; sessionId: s
       and message.status = 'completed' and message.type in ('user','assistant','system','compaction') and part.type = 'text'
     ${keyset.sql}
     order by message.depth desc, message.id desc, part.position desc, part.id desc limit @limit
-    `).all({ workspaceId: input.workspaceId, archiveHeadMessageId: boundary.archiveHeadMessageId, query: toSafeTrigramMatchQuery(query), limit: fetchLimit, ...keyset.params }) as ArchiveRow[];
+    `).all({ workspaceId: input.workspaceId, archiveHeadMessageId: boundary.archiveHeadMessageId, query: matchQuery, limit: fetchLimit, ...keyset.params }) as ArchiveRow[];
   return toPage(rows, limit, "newest", { workspaceId: input.workspaceId, sessionId: input.sessionId, contextRootMessageId: boundary.contextRootMessageId });
 }

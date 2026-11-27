@@ -399,13 +399,12 @@ export class BuiltinToolProvider implements ToolProvider {
       }
       case "archive_search": {
         const query = requireNonEmptyStringArg(args.query, "archive_search.query");
-        if ([...query.trim()].length < 3) throw new Error("archive_search.query must contain at least 3 characters");
         const cursor = typeof args.cursor === "string" ? args.cursor : undefined;
         const limit = args.limit == null ? undefined : parseOptionalPositiveIntegerArg(args.limit, "archive_search.limit");
         return await ctx.apiClient.archiveSearch({
           workspaceId: ctx.run.workspaceId,
           sessionId: ctx.run.sessionId,
-          query: query.trim(),
+          query,
           ...(cursor ? { cursor } : {}),
           ...(limit ? { limit } : {}),
         });

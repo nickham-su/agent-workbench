@@ -2,11 +2,11 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import Database from "better-sqlite3";
 import { AGENT_SCHEMA_VERSION, assertAgentSchemaSupported, canonicalAgentSql, initSchema } from "./schema.js";
+import { createArchivedTextFts } from "../../modules/agent/archive/agent-archive-index.js";
 
 const preservedTables = [
   "agent_session", "agent_message", "agent_message_part", "agent_tool_execution", "agent_run", "session_run_state",
   "agent_session_queue_control", "agent_user_message_receipt", "agent_queue_input_binding", "agent_queue_operation",
-  "agent_text_part_fts_map", "agent_archived_text_fts",
 ] as const;
 
 function dataSnapshot(db: Database.Database) {
@@ -18,7 +18,7 @@ function indexSnapshot(db: Database.Database) {
   return db.prepare("select name,tbl_name,sql from sqlite_schema where type='index' order by name").all();
 }
 
-test("v28 SQLite upgrade preserves session graph, tool execution, Run, queue and archive indexes", t => {
+test("v28 SQLite upgrade preserves session graph, tool execution, Run and queue, and rebuilds the archive index", t => {
   const db = new Database(":memory:");
   const fresh = new Database(":memory:");
   t.after(() => { fresh.close(); db.close(); });
@@ -26,11 +26,12 @@ test("v28 SQLite upgrade preserves session graph, tool execution, Run, queue and
     connection.pragma("foreign_keys=ON");
     initSchema(connection);
   }
-  // Recover the released CREATE layout (v29 only appends these columns) without
-  // editing sqlite_schema or disabling constraints in the fixture.
+  // Recover the released CREATE layout without editing sqlite_schema or disabling constraints.
   db.exec(`alter table agent_session drop column history_epoch;
     alter table agent_message drop column compaction_commit_fingerprint;
+    drop table agent_archived_text_fts;
     update agent_schema_meta set version=28, file_cleanup_pending=1;`);
+  createArchivedTextFts(db, true);
   assert.doesNotThrow(() => assertAgentSchemaSupported(db));
   assert.equal((db.pragma("table_info(agent_session)") as { name: string }[]).some(col => col.name === "history_epoch"), false);
   db.exec(`
@@ -63,6 +64,10 @@ test("v28 SQLite upgrade preserves session graph, tool execution, Run, queue and
   const before = dataSnapshot(db);
   assert.deepEqual(initSchema(db), { fileCleanupPending: true });
   assert.deepEqual(dataSnapshot(db), before);
+  assert.deepEqual(db.prepare(`select map.part_id, fts.text from agent_text_part_fts_map map
+    join agent_archived_text_fts fts on fts.rowid = map.fts_rowid order by map.part_id`).all(), [
+    { part_id: "p", text: "fixture" }, { part_id: "summary-text", text: "prior summary" },
+  ]);
   assert.deepEqual(indexSnapshot(db), indexes);
   assert.deepEqual(db.prepare("select version from agent_schema_meta").get(), { version: AGENT_SCHEMA_VERSION });
   assert.deepEqual(db.prepare("select history_epoch from agent_session where id='s'").get(), { history_epoch: 0 });

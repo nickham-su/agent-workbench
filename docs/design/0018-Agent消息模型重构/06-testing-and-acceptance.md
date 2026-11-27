@@ -125,17 +125,20 @@
 - `agent_archived_text_fts.rowid` 与 `agent_text_part_fts_map.fts_rowid` 一一对应，`map.part_id` 与主表 Part 主键一致。
 - completed 重试 / 恢复重复提交时，同一 Part 在 FTS 与 map 中均不重复插入，仍只命中一次。
 - 同一 eligible completed TextPart 全局只索引一次，不同 Session 查询共享前缀时结果一致且来源唯一。
-- 受控重建后，FTS 命中集与主表查询结果一致。
+- 受控重建及 v30 首次启动迁移后，索引逐份覆盖符合条件的主表 Part，映射无遗漏或孤儿；消息原文不变。
+- 用 257 条符合条件的 Part 验证跨批次的 FTS 映射；迁移后同一查询命中已归档和未归档的索引行时，后者在归档边界推进前不可见。
+- 新库直接创建新索引，成功后重启不重复回填。回填时逐条记录跨过的 5% 阈值至 `95%`，包括最后一片跨过的中间阈值；旧空库只在提交后记录一条 `100%`。
+- 迁移失败回滚并阻止启动，不记录 `100%`；仅事务提交成功时记录 `100%`。
 - `archive_read` 第二页 keyset 分页无重复、无遗漏，响应始终按旧到新。
 - `archive_search` 响应按新到旧，第二页无重复、无遗漏。
 - 普通 append / streaming / tool 更新后，旧 cursor 仍然有效。
 - `contextRoot` 变化后，旧 cursor 失效并被拒绝。
 - 共享 Message 在一个 Session 已归档、另一个 Session 未归档时查询结果正确。
 - `regex` 参数被移除或明确不支持。
-- 中文 trigram 检索可命中。
 - 伪造 cursor、跨 Workspace cursor、超出当前归档范围的 cursor 被拒绝。
 - cursor 先做完整性与祖先校验，再应用 keyset 谓词，校验失败稳定拒绝。
-- trigram 查询词少于 3 个字符时稳定拒绝，不返回模糊匹配结果。
+- 单字、双字查询合法；空白或含 NUL 的查询拒绝，仅标点的合法查询返回空页且不跳过现有会话和 cursor 校验。
+- 用固定样例验证查询走分词索引并返回原文，不返回 `excerpt`；分词效果和部署性能不作为本次验收门槛。
 - Workspace 删除后，其下 Message/Part 对应的 FTS 行与 map 行被一并清空。
 
 ### Run 恢复与提示

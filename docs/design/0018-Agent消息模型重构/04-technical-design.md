@@ -19,7 +19,7 @@ API
 
 SQLite
   ├─ Message / Part / ToolExecution 权威数据
-  ├─ FTS5 trigram 派生索引
+  ├─ FTS5 中英文分词派生索引
   └─ attachment / run / session 元数据
 ```
 
@@ -185,7 +185,7 @@ CREATE VIRTUAL TABLE agent_archived_text_fts USING fts5(
   text,
   message_depth UNINDEXED,
   part_position UNINDEXED,
-  tokenize = 'trigram'
+  tokenize = 'unicode61 remove_diacritics 0'
 );
 
 CREATE TABLE agent_text_part_fts_map (
@@ -201,7 +201,7 @@ CREATE TABLE agent_text_part_fts_map (
 - streaming 阶段不更新；
 - completed 事务中按 `part_id` 幂等 upsert；
 - 写入失败时所在完成事务必须回滚；
-- 可通过主表与映射表重建。
+- 索引和映射均可从主表重建。
 
 ### ImagePart 关联调整
 
@@ -586,7 +586,7 @@ SELECT
   p.message_id,
   m.depth,
   p.position,
-  snippet(agent_archived_text_fts, 0, '[', ']', ' … ', 24) AS excerpt
+  p.text AS text
 FROM agent_archived_text_fts AS fts
 JOIN agent_text_part_fts_map AS map
   ON map.fts_rowid = fts.rowid
@@ -614,9 +614,9 @@ LIMIT :limit;
 
 - `archive_search` 响应按新到旧返回；
 - cursor 与 `archive_read` 一样不绑定 revision，只在 `contextRoot` 变化后失效；
-- tokenizer 使用 `trigram`；
-- 查询词至少 3 个字符；
-- 查询词少于 3 个字符时稳定拒绝，不返回模糊匹配结果；
+- 写入与查询共用 `Intl.Segmenter('zh-CN', { granularity: 'word' })`，保留 `isWordLike` 片段、以空格拼接，使用 FTS5 `unicode61 remove_diacritics 0`；查询作为一个字面短语匹配，词须相邻且顺序一致，不做子串匹配、原文回退或词形还原；
+- 查询去掉首尾空白后须非空，且不能含 NUL；单字、双字合法。非空但无可索引词时，在现有归档边界与 cursor 校验后返回空页；
+- `text` 始终取 Part 原文，暂不返回 `excerpt`；
 - 移除 `regex` 参数；
 - 旧 `beforePos` 概念由不透明 cursor 替代；
 - 必须同时满足 FTS 命中和当前 Session 归档祖先链可达；
@@ -629,7 +629,7 @@ LIMIT :limit;
 - 与 Message completed 处于同一 SQLite 事务；
 - 对每个 eligible completed TextPart，先按 `part_id` 查询 `agent_text_part_fts_map`；
 - 不存在：
-  - 插入 `agent_archived_text_fts(text, message_depth, part_position)`
+  - 将分词后的文本插入 `agent_archived_text_fts(text, message_depth, part_position)`；无可索引词的 Part 保留空索引行以维持一一映射
   - 取 `rowid`
   - 插入 `agent_text_part_fts_map(part_id, fts_rowid)`
 - 已存在：
@@ -642,9 +642,12 @@ LIMIT :limit;
 ### 受控重建
 
 - 在受控事务中清空 `agent_archived_text_fts` 与 `agent_text_part_fts_map`；
-- 扫描所有 eligible completed TextPart；
+- 按 Part 的稳定顺序分批读取主表中所有 eligible completed TextPart；
 - 重新插入 FTS 并重建 map；
-- 重建结果必须与主表查询一致。
+- 校验每个 eligible Part 都有对应的 map 和 FTS 行，并校验总数与坐标。
+- v30 首次启动在现有 schema 升级事务中替换旧 `trigram` 索引，回填并校验后更新版本；失败回滚并阻止启动，成功后只保留新索引，重启不重建。消息原文、`archive_read` 和 Workspace 清理契约不变。
+- 回填每跨过一个 5% 阈值都按顺序单独记录比例和计数，最后一个片段跨过的中间阈值也记录至 `95%`。`100%` 仅在事务提交后记录；旧空库只记录一条 `100%`。
+- 升级前停止共享该数据库的其他进程，先单实例启动 API 完成升级，成功后再启动其他进程，避免并行启动等锁超过现有的 8 秒 `busy_timeout` 而退出。
 
 ### Workspace 删除
 

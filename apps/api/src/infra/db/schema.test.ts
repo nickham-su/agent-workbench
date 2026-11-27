@@ -481,17 +481,18 @@ test("Session deletion preserves shared messages and executions while origin ref
   db.close();
 });
 
-test("FTS map enforces one global rowid per Part and uses trigram tokenizer", () => {
+test("FTS map enforces one global rowid per Part and new schema indexes words", () => {
   const db = createDb();
   insertWorkspace(db);
   insertMessage(db, { id: "message-a", type: "user" });
   db.prepare(`insert into agent_message_part (id, message_id, position, type, text, updated_revision, created_at, updated_at)
-    values ('part-a', 'message-a', 0, 'text', '中文检索文本', 0, 1, 1)`).run();
-  db.prepare("insert into agent_archived_text_fts (rowid, text, message_depth, part_position) values (101, ?, 0, 0)").run("中文检索文本");
+    values ('part-a', 'message-a', 0, 'text', 'a word', 0, 1, 1)`).run();
+  db.prepare("insert into agent_archived_text_fts (rowid, text, message_depth, part_position) values (101, ?, 0, 0)").run("a word");
   db.prepare("insert into agent_text_part_fts_map (part_id, fts_rowid, created_at) values ('part-a', 101, 1)").run();
   assert.throws(() => db.prepare("insert into agent_text_part_fts_map (part_id, fts_rowid, created_at) values ('part-a', 102, 1)").run(), /UNIQUE/);
   assert.throws(() => db.prepare("insert into agent_text_part_fts_map (part_id, fts_rowid, created_at) values ('part-b', 101, 1)").run(), /UNIQUE/);
-  assert.equal((db.prepare("select count(*) as count from agent_archived_text_fts where agent_archived_text_fts match '中文检'").get() as { count: number }).count, 1);
+  assert.match((db.prepare("select sql from sqlite_schema where name = 'agent_archived_text_fts'").get() as { sql: string }).sql, /unicode61 remove_diacritics 0/);
+  assert.deepEqual(db.prepare("select rowid from agent_archived_text_fts where agent_archived_text_fts match 'a'").all(), [{ rowid: 101 }]);
   db.close();
 });
 

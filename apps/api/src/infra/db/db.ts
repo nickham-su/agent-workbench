@@ -17,7 +17,13 @@ export async function openDb(dataDir: string): Promise<Db> {
   try {
     // journal_mode 是持久化数据库设置，必须在 fail-closed 分类成功后才能修改。
     assertAgentSchemaSupported(db);
-    const init = initSchema(db);
+    const init = initSchema(db, (event) => {
+      if (event === "failed") {
+        console.warn("[AGENT_ARCHIVE_INDEX_MIGRATION] failed; rolled back");
+      } else {
+        console.info(`[AGENT_ARCHIVE_INDEX_MIGRATION] ${event.percent}% (${event.processed}/${event.total})`);
+      }
+    });
     db.pragma("journal_mode = WAL");
     registerAgentQueryFunctions(db);
     if (init.fileCleanupPending) {

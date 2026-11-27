@@ -1,4 +1,8 @@
 import Database from "better-sqlite3";
+import {
+  backfillArchivedTextFts, createArchivedTextFts, replaceArchivedTextFtsSchema,
+  type ArchiveIndexMigrationProgress,
+} from "../../modules/agent/archive/agent-archive-index.js";
 import type { Db } from "./db.js";
 import { initialAgentSessionTabVisible } from "./agent-session-tab-state.js";
 import {
@@ -6,8 +10,8 @@ import {
   createAgentQueueDomainSchema, upgradeAgentQueueBufferSchema, upgradeAgentInputHistorySchema, ensureAgentQueueIndependentSchema, hasAgentQueueIndependentSchema
 } from "./agent-queue-schema.js";
 
-/** v23 through v28 upgrade in place; only the older-version policy may rebuild. */
-export const AGENT_SCHEMA_VERSION = 29;
+/** v23 through v29 upgrade in place; only the older-version policy may rebuild. */
+export const AGENT_SCHEMA_VERSION = 30;
 const ADD_COMPACTION_HISTORY_FIELDS = `
   alter table agent_session add column history_epoch integer not null default 0 check (history_epoch >= 0);
   alter table agent_message add column compaction_commit_fingerprint text check (
@@ -626,7 +630,7 @@ const TARGET_AGENT_TABLE_COLUMNS: Record<string, readonly string[]> = {
   agent_message: [...V28_AGENT_TABLE_COLUMNS.agent_message!, "compaction_commit_fingerprint"],
 };
 
-type AgentSchemaClassification = "clean" | "legacy-unversioned" | "current" | "upgradeable-v23" | "upgradeable-v24" | "upgradeable-v25" | "upgradeable-v26" | "upgradeable-v27" | "upgradeable-v28" | "rebuildable" | "unsupported";
+type AgentSchemaClassification = "clean" | "legacy-unversioned" | "current" | "upgradeable-v23" | "upgradeable-v24" | "upgradeable-v25" | "upgradeable-v26" | "upgradeable-v27" | "upgradeable-v28" | "upgradeable-v29" | "rebuildable" | "unsupported";
 
 function listAgentSchemaObjects(db: Db) {
   return (db.prepare(`
@@ -843,6 +847,7 @@ type CanonicalAgentSchemas = {
   v27: AgentSchemaDefinition[][];
   v28: AgentSchemaDefinition[][];
   v29: AgentSchemaDefinition[][];
+  v30: AgentSchemaDefinition[][];
   optionalIndexNames: Set<string>;
 };
 let canonicalAgentSchemas: CanonicalAgentSchemas | undefined;
@@ -862,7 +867,7 @@ function getCanonicalAgentSchemas(): CanonicalAgentSchemas {
   const target = new Database(":memory:");
   try {
     createBaseSchema(source);
-    createAgentSchema(source, false, false, false, false);
+    createAgentSchema(source, false, { includeSessionVisibility: false, includeModelRequestError: false, includeQueue: false, legacyTrigram: true });
     const requiredNames = new Set(agentSchemaDefinitions(source).map((object) => object.name));
     ensureAnalyticsCollectorIndexes(source);
     const v23 = agentSchemaDefinitions(source);
@@ -874,14 +879,14 @@ function getCanonicalAgentSchemas(): CanonicalAgentSchemas {
     source.exec(ADD_MODEL_REQUEST_ERROR);
     const upgradedV25 = agentSchemaDefinitions(source);
     createBaseSchema(fresh);
-    createAgentSchema(fresh, false, true, false, false);
+    createAgentSchema(fresh, false, { includeModelRequestError: false, includeQueue: false, legacyTrigram: true });
     ensureAnalyticsCollectorIndexes(fresh);
     const freshV24 = agentSchemaDefinitions(fresh);
     fresh.exec(ADD_MODEL_REQUEST_ERROR);
     const freshV25 = agentSchemaDefinitions(fresh);
     // CREATE and ALTER put new columns on opposite sides of table constraints.
     createBaseSchema(target);
-    createAgentSchema(target, false, true, true, false);
+    createAgentSchema(target, false, { includeQueue: false, legacyTrigram: true });
     ensureAnalyticsCollectorIndexes(target);
     const freshCreatedV25 = agentSchemaDefinitions(target);
     for (const reference of [source, fresh, target]) {
@@ -894,21 +899,23 @@ function getCanonicalAgentSchemas(): CanonicalAgentSchemas {
     const freshCurrent = new Database(":memory:");
     try {
       createBaseSchema(legacyFresh);
-      createAgentSchema(legacyFresh, false, true, true, true, true);
+      createAgentSchema(legacyFresh, false, { legacyInputState: true, legacyTrigram: true });
       ensureAnalyticsCollectorIndexes(legacyFresh);
       const v27 = [target, fresh, source, legacyFresh].map(agentSchemaDefinitions);
       for (const reference of [source, fresh, target, legacyFresh]) upgradeAgentInputHistorySchema(reference);
       createBaseSchema(freshCurrent);
-      createAgentSchema(freshCurrent, false);
+      createAgentSchema(freshCurrent, false, { legacyTrigram: true });
       ensureAnalyticsCollectorIndexes(freshCurrent);
       const references = [target, fresh, source, legacyFresh, freshCurrent];
       const v28 = references.map(agentSchemaDefinitions);
       // Use the identical ADD COLUMN statements for creation and migration. Preserve
       // the already accepted inherited SQLite definitions from v23–v28.
       for (const reference of references) reference.exec(ADD_COMPACTION_HISTORY_FIELDS);
+      const v29 = references.map(agentSchemaDefinitions);
+      for (const reference of references) replaceArchivedTextFtsSchema(reference);
       canonicalAgentSchemas = { v23, v24: [freshV24, upgradedV24],
         v25: [freshCreatedV25, freshV25, upgradedV25],
-        v26, v27, v28, v29: references.map(agentSchemaDefinitions), optionalIndexNames };
+        v26, v27, v28, v29, v30: references.map(agentSchemaDefinitions), optionalIndexNames };
     } finally { legacyFresh.close(); freshCurrent.close(); }
     return canonicalAgentSchemas;
   } finally { source.close(); fresh.close(); target.close(); }
@@ -918,7 +925,7 @@ function hasCanonicalAgentSchema(db: Db, version: number) {
   const canonical = getCanonicalAgentSchemas();
   const actual = agentSchemaDefinitions(db);
   const names = new Set(actual.map((object) => object.name));
-  const candidates = version === 23 ? [canonical.v23] : version === 24 ? canonical.v24 : version === 25 ? canonical.v25 : version === 26 ? canonical.v26 : version === 27 ? canonical.v27 : version === 28 ? canonical.v28 : canonical.v29;
+  const candidates = version === 23 ? [canonical.v23] : version === 24 ? canonical.v24 : version === 25 ? canonical.v25 : version === 26 ? canonical.v26 : version === 27 ? canonical.v27 : version === 28 ? canonical.v28 : version === 29 ? canonical.v29 : canonical.v30;
   const signature = JSON.stringify(actual);
   return candidates.some((expected) => signature === JSON.stringify(expected.filter((object) =>
     !canonical.optionalIndexNames.has(object.name) || names.has(object.name))));
@@ -947,21 +954,21 @@ function classifyAgentSchema(db: Db): AgentSchemaClassification {
     const rows = db.prepare("select id, version from agent_schema_meta").all() as Array<{ id: unknown; version: unknown }>;
     if (rows.length !== 1 || rows[0]?.id !== 1) return "unsupported";
     const version = rows[0]?.version;
-    if (![18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, AGENT_SCHEMA_VERSION].includes(version as number)) return "unsupported";
-    const expectedTables = (version === 28 || version === AGENT_SCHEMA_VERSION) ? TARGET_AGENT_TABLES : (version === 26 || version === 27) ? LEGACY_QUEUE_AGENT_TABLES : V25_AGENT_TABLES;
+    if (typeof version !== "number" || !Number.isInteger(version) || version < 18 || version > AGENT_SCHEMA_VERSION) return "unsupported";
+    const expectedTables = version >= 28 ? TARGET_AGENT_TABLES : version >= 26 ? LEGACY_QUEUE_AGENT_TABLES : V25_AGENT_TABLES;
     if (names.size !== expectedTables.size || [...names].some(name => !expectedTables.has(name))) return "unsupported";
-    if (version !== 23 && version !== 24 && version !== 25 && version !== 26 && version !== 27 && version !== 28 && version !== AGENT_SCHEMA_VERSION) return "rebuildable";
-    if ((version === 26 || version === 27 || version === 28 || version === AGENT_SCHEMA_VERSION) && AGENT_QUEUE_INDEPENDENT_TABLES.some(table => !tableExists(db, table))) return "unsupported";
-    const columns = version === 23 ? V23_AGENT_TABLE_COLUMNS : version === 24 ? V24_AGENT_TABLE_COLUMNS : version === 25 ? V25_AGENT_TABLE_COLUMNS : version === AGENT_SCHEMA_VERSION ? TARGET_AGENT_TABLE_COLUMNS : V28_AGENT_TABLE_COLUMNS;
+    if (version < 23) return "rebuildable";
+    if (version >= 26 && AGENT_QUEUE_INDEPENDENT_TABLES.some(table => !tableExists(db, table))) return "unsupported";
+    const columns = version === 23 ? V23_AGENT_TABLE_COLUMNS : version === 24 ? V24_AGENT_TABLE_COLUMNS : version === 25 ? V25_AGENT_TABLE_COLUMNS : version >= 29 ? TARGET_AGENT_TABLE_COLUMNS : V28_AGENT_TABLE_COLUMNS;
     const expectedColumns = [...expectedTables].every((table) =>
       !columns[table] || hasExactColumns(db, table, columns[table]!)
     );
     if (!expectedColumns) return "unsupported";
     // Validate definitions before any live semantic probe can write, even temporarily.
-    if (!hasCanonicalAgentSchema(db, version as number)) return "unsupported";
+    if (!hasCanonicalAgentSchema(db, version)) return "unsupported";
     if (version !== 23 && !hasSessionVisibilitySemantics(db)) return "unsupported";
     if (!hasCurrentAgentRunConstraintSemantics(db)) return "unsupported";
-    return version === 23 ? "upgradeable-v23" : version === 24 ? "upgradeable-v24" : version === 25 ? "upgradeable-v25" : version === 26 ? "upgradeable-v26" : version === 27 ? "upgradeable-v27" : version === 28 ? "upgradeable-v28" : "current";
+    return version === 23 ? "upgradeable-v23" : version === 24 ? "upgradeable-v24" : version === 25 ? "upgradeable-v25" : version === 26 ? "upgradeable-v26" : version === 27 ? "upgradeable-v27" : version === 28 ? "upgradeable-v28" : version === 29 ? "upgradeable-v29" : "current";
   }
 
   if (objects.length === 0) return "clean";
@@ -1015,7 +1022,13 @@ function rebuildAgentDomain(db: Db, fileCleanupPending: boolean) {
 
 // Optional source-layout arguments are used only in isolated canonical references;
 // production creation always targets the latest schema.
-function createAgentSchema(db: Db, fileCleanupPending: boolean, includeSessionVisibility = true, includeModelRequestError = true, includeQueue = true, legacyInputState = false) {
+function createAgentSchema(db: Db, fileCleanupPending: boolean, {
+  includeSessionVisibility = true, includeModelRequestError = true,
+  includeQueue = true, legacyInputState = false, legacyTrigram = false,
+}: {
+  includeSessionVisibility?: boolean; includeModelRequestError?: boolean;
+  includeQueue?: boolean; legacyInputState?: boolean; legacyTrigram?: boolean;
+} = {}) {
   db.exec(`
     create table agent_schema_meta (
       id integer primary key check (id = 1),
@@ -1219,13 +1232,6 @@ function createAgentSchema(db: Db, fileCleanupPending: boolean, includeSessionVi
       foreign key (active_assistant_message_id) references agent_message(id) on delete set null
     );
 
-    create virtual table agent_archived_text_fts using fts5(
-      text,
-      message_depth unindexed,
-      part_position unindexed,
-      tokenize = 'trigram'
-    );
-
     create table agent_text_part_fts_map (
       part_id text primary key,
       fts_rowid integer not null unique,
@@ -1327,6 +1333,7 @@ function createAgentSchema(db: Db, fileCleanupPending: boolean, includeSessionVi
     end;
   `);
 
+  createArchivedTextFts(db, legacyTrigram);
   if (includeQueue) {
     db.exec(ADD_INTERACTIVE_QUEUE_COLUMN);
     createAgentQueueDomainSchema(db, false, legacyInputState);
@@ -1409,34 +1416,43 @@ function upgradeAgentSchemaV25(db: Db) {
   if (classifyAgentSchema(db) !== "upgradeable-v26") throwUnsupportedAgentSchema();
 }
 
-export function initSchema(db: Db): AgentSchemaInitResult {
+type ArchiveIndexMigrationReporter = (event: ArchiveIndexMigrationProgress | "failed") => void;
+
+export function initSchema(db: Db, reportArchiveIndexMigration?: ArchiveIndexMigrationReporter): AgentSchemaInitResult {
   const classification = classifyAgentSchema(db);
   if (classification === "unsupported") throwUnsupportedAgentSchema();
   const migrate = classification.startsWith("upgradeable-");
   const foreignKeys = db.pragma("foreign_keys", { simple: true });
   if (migrate && db.inTransaction) throw new Error("Agent schema migration requires its own transaction");
   if (migrate) db.pragma("foreign_keys = OFF");
-  try { return initSchemaInternal(db); }
+  try { return initSchemaInternal(db, reportArchiveIndexMigration); }
   finally { if (migrate) db.pragma(`foreign_keys = ${foreignKeys ? "ON" : "OFF"}`); }
 }
 
-function initSchemaInternal(db: Db): AgentSchemaInitResult {
+function initSchemaInternal(db: Db, reportArchiveIndexMigration?: ArchiveIndexMigrationReporter): AgentSchemaInitResult {
   // Reclassify after reserving the writer: a second starter may already have
   // completed the migration since openDb's advisory precheck.
-  const checked = db.transaction(() => {
+  let migratingArchiveIndex = false;
+  const initialize = db.transaction(() => {
     const classification = classifyAgentSchema(db);
     if (classification === "unsupported") throwUnsupportedAgentSchema();
-    if (classification !== "current" && classification !== "upgradeable-v23" && classification !== "upgradeable-v24" && classification !== "upgradeable-v25" && classification !== "upgradeable-v26" && classification !== "upgradeable-v27" && classification !== "upgradeable-v28") return { classification };
+    if (classification !== "current" && !classification.startsWith("upgradeable-")) return { classification };
+    migratingArchiveIndex = classification !== "current";
     createBaseSchema(db);
     if (classification === "upgradeable-v23") upgradeAgentSchemaV23(db);
     if (classification === "upgradeable-v23" || classification === "upgradeable-v24") upgradeAgentSchemaV24(db);
     if (classification === "upgradeable-v23" || classification === "upgradeable-v24" || classification === "upgradeable-v25") upgradeAgentSchemaV25(db);
-    if (classification !== "current") {
-      if (classification !== "upgradeable-v28") {
-        if (classification !== "upgradeable-v27") upgradeAgentQueueBufferSchema(db);
-        upgradeAgentInputHistorySchema(db);
+    let archivePartCount: number | undefined;
+    if (migratingArchiveIndex) {
+      if (classification !== "upgradeable-v29") {
+        if (classification !== "upgradeable-v28") {
+          if (classification !== "upgradeable-v27") upgradeAgentQueueBufferSchema(db);
+          upgradeAgentInputHistorySchema(db);
+        }
+        db.exec(ADD_COMPACTION_HISTORY_FIELDS);
       }
-      db.exec(ADD_COMPACTION_HISTORY_FIELDS);
+      replaceArchivedTextFtsSchema(db);
+      archivePartCount = backfillArchivedTextFts(db, Date.now(), reportArchiveIndexMigration);
       if (!hasCanonicalAgentSchema(db, AGENT_SCHEMA_VERSION)) throwUnsupportedAgentSchema();
       assertAgentForeignKeysValid(db);
       db.prepare("update agent_schema_meta set version=?,updated_at=? where id=1").run(AGENT_SCHEMA_VERSION, Date.now());
@@ -1446,9 +1462,23 @@ function initSchemaInternal(db: Db): AgentSchemaInitResult {
     const row = db.prepare("select file_cleanup_pending as fileCleanupPending from agent_schema_meta where id = 1").get() as {
       fileCleanupPending: number;
     };
-    return { result: { fileCleanupPending: row.fileCleanupPending === 1 } };
-  }).immediate();
-  if (checked.result) return checked.result;
+    return { result: { fileCleanupPending: row.fileCleanupPending === 1 }, archivePartCount };
+  });
+  let checked: ReturnType<typeof initialize>;
+  try {
+    checked = initialize.immediate();
+  } catch (error) {
+    if (migratingArchiveIndex) reportArchiveIndexMigration?.("failed");
+    throw error;
+  }
+  if (checked.result) {
+    // initSchema rejects an existing transaction for upgrades; immediate() has
+    // committed the outer transaction (including the version change) here.
+    if (checked.archivePartCount !== undefined) {
+      reportArchiveIndexMigration?.({ percent: 100, processed: checked.archivePartCount, total: checked.archivePartCount });
+    }
+    return checked.result;
+  }
 
   createBaseSchema(db);
   const hadAgentDomain = checked.classification === "legacy-unversioned" || checked.classification === "rebuildable";

@@ -36,8 +36,10 @@ function v24(filename = ":memory:", freshVisibility = false, pending = 0) {
   `);
   return db;
 }
-function history(db: Database.Database) {
-  return ["agent_session", "workspace_session_tab_state", "agent_message", "agent_message_part", "agent_run", "session_run_state", "agent_archived_text_fts", "agent_text_part_fts_map"]
+function history(db: Database.Database, includeDerivedArchive = true) {
+  const tables = ["agent_session", "workspace_session_tab_state", "agent_message", "agent_message_part", "agent_run", "session_run_state"];
+  if (includeDerivedArchive) tables.push("agent_archived_text_fts", "agent_text_part_fts_map");
+  return tables
     .map((table) => ({ table, rows: (db.prepare(`select * from ${table} order by rowid`).all() as Record<string, unknown>[])
       .map(({ model_request_error_json: _newField, interactive_queue_enabled: _queueField, history_epoch: _epoch, compaction_commit_fingerprint: _fingerprint, ...row }) => row) }));
 }
@@ -45,17 +47,17 @@ function history(db: Database.Database) {
 for (const freshVisibility of [false, true]) for (const pending of [0, 1]) test(`v24 diagnostics migration preserves history, visibility, run state and cleanup marker (${freshVisibility ? "CREATE" : "ALTER"}, pending=${pending})`, () => {
   const db = v24(":memory:", freshVisibility, pending);
   try {
-    const before = history(db);
+    const before = history(db, false);
     assert.doesNotThrow(() => assertAgentSchemaSupported(db));
     assert.deepEqual(initSchema(db), { fileCleanupPending: pending === 1 });
-    assert.deepEqual(history(db), before);
+    assert.deepEqual(history(db, false), before);
     assert.deepEqual(db.prepare("select model_request_error_json from session_run_state").get(), { model_request_error_json: null });
     assert.deepEqual(db.prepare("select version,file_cleanup_pending from agent_schema_meta").get(), { version: AGENT_SCHEMA_VERSION, file_cleanup_pending: pending });
     assert.deepEqual(db.prepare("pragma foreign_key_check").all(), []);
     const diagnostic = JSON.stringify({ statusCode: 503, responseBody: "retained diagnostic", message: "HTTP 503", truncated: false });
     db.prepare("update session_run_state set model_request_error_json=?").run(diagnostic);
     initSchema(db);
-    assert.deepEqual(history(db), before);
+    assert.deepEqual(history(db, false), before);
     assert.deepEqual(db.prepare("select model_request_error_json from session_run_state").get(), { model_request_error_json: diagnostic });
   } finally { db.close(); }
 });
@@ -104,11 +106,11 @@ test("v25 canonical validation rejects a version-only upgrade and damaged diagno
 test("real openDb v24 upgrade leaves artifact files and database history intact", async () => {
   const directory = mkdtempSync(path.join(tmpdir(), "model-error-v24-"));
   try {
-    const old = v24(dbPath(directory)), before = history(old); old.close();
+    const old = v24(dbPath(directory)), before = history(old, false); old.close();
     const artifacts = workspaceAgentArtifactsRoot(workspaceRoot(directory, "ws")); mkdirSync(artifacts, { recursive: true });
     const file = path.join(artifacts, "fixture.txt"); writeFileSync(file, "existing artifact");
     const db = await openDb(directory);
-    try { assert.deepEqual(history(db), before); assert.equal(readFileSync(file, "utf8"), "existing artifact"); }
+    try { assert.deepEqual(history(db, false), before); assert.equal(readFileSync(file, "utf8"), "existing artifact"); }
     finally { db.close(); }
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });

@@ -48,9 +48,10 @@ function v23(filename = ":memory:", pending = 0, ddl = v23Ddl) {
     values ('execution','task','manual','running',?,'request','p-default','run',11,13,11)`).run(snapshot);
   return db;
 }
-function businessData(db: Database.Database) {
+function businessData(db: Database.Database, includeDerivedArchive = true) {
   const tables = ["workspaces", "agent_session", "agent_attachment", "agent_message", "agent_message_part", "agent_run", "agent_tool_execution",
-    "agent_client_request", "session_run_state", "agent_archived_text_fts", "agent_text_part_fts_map", "scheduled_agent_task", "scheduled_agent_execution"];
+    "agent_client_request", "session_run_state", "scheduled_agent_task", "scheduled_agent_execution"];
+  if (includeDerivedArchive) tables.push("agent_archived_text_fts", "agent_text_part_fts_map");
   return tables.map((table) => ({ table, rows: (db.prepare(`select * from ${table} order by rowid`).all() as Record<string, unknown>[])
     .map(({ visibility: _visibility, model_request_error_json: _modelRequestError, interactive_queue_enabled: _interactiveQueue, history_epoch: _epoch, compaction_commit_fingerprint: _fingerprint, ...row }) => row) }));
 }
@@ -70,10 +71,10 @@ const expectedStates = [
 for (const pending of [0, 1]) test(`v23 incremental migration preserves history, run/task identity and pending=${pending}`, () => {
   const db = v23(":memory:", pending);
   try {
-    const before = businessData(db);
+    const before = businessData(db, false);
     assert.doesNotThrow(() => assertAgentSchemaSupported(db));
     assert.deepEqual(initSchema(db), { fileCleanupPending: pending === 1 });
-    assert.deepEqual(businessData(db), before);
+    assert.deepEqual(businessData(db, false), before);
     assert.deepEqual(actualStates(db), expectedStates);
     assert.deepEqual(db.prepare("select version,file_cleanup_pending as pending from agent_schema_meta").get(), { version: AGENT_SCHEMA_VERSION, pending });
     assert.equal((db.prepare("select count(*) n from agent_session where visibility <> 'listed'").get() as {n:number}).n, 0);
@@ -318,11 +319,11 @@ test("H1b released v23, fresh v24 and ALTER v24 accept keyword case and safe whi
     try {
       if (target === "upgraded-v24") db.exec("alter table agent_session add column visibility text not null default 'listed' check (visibility in ('listed', 'unlisted'))");
       if (target !== "v23") db.exec("update agent_schema_meta set version=24");
-      const before = allSchemaAndData(db), business = businessData(db);
+      const before = allSchemaAndData(db), business = businessData(db, false);
       assert.doesNotThrow(() => assertAgentSchemaSupported(db));
       assert.deepEqual(allSchemaAndData(db), before, "successful lexical preflight leaves no probe residue");
       assert.deepEqual(initSchema(db), { fileCleanupPending: true });
-      assert.deepEqual(businessData(db), business);
+      assert.deepEqual(businessData(db, false), business);
     } finally { db.close(); }
   }
 });
@@ -339,10 +340,11 @@ test("H1 canonical validation accepts missing optional Analytics indexes without
       db.exec(`drop index idx_agent_session_updated_id; drop index idx_agent_run_updated_run_id;
         drop index idx_agent_message_updated_id; drop index idx_agent_tool_execution_updated_id;`);
       if (target !== "v23") db.exec("delete from workspace_session_tab_state where session_id='p-default'");
-      const before = businessData(db), tabs = actualStates(db);
+      const includeDerivedArchive = target !== "v23";
+      const before = businessData(db, includeDerivedArchive), tabs = actualStates(db);
       assert.doesNotThrow(() => assertAgentSchemaSupported(db));
       assert.doesNotThrow(() => initSchema(db));
-      assert.deepEqual(businessData(db), before);
+      assert.deepEqual(businessData(db, includeDerivedArchive), before);
       if (target !== "v23") assert.deepEqual(actualStates(db), tabs, "current startup cannot repair or globally gate on missing Tab rows");
     } finally { db.close(); }
   }
@@ -430,6 +432,7 @@ test("offline backup and rollback restore the same v23 database and artifact sna
     mkdirSync(active);
     const old = v23(dbPath(active));
     const expected = businessData(old), states = actualStates(old);
+    const expectedHistory = businessData(old, false);
     old.close(); // Offline backup: no writer or WAL is left open while copying.
     const artifactRelative = path.relative(active, path.join(workspaceAgentArtifactsRoot(workspaceRoot(active, "a")), "fixture.txt"));
     mkdirSync(path.dirname(path.join(active, artifactRelative)), { recursive: true });
@@ -439,7 +442,7 @@ test("offline backup and rollback restore the same v23 database and artifact sna
     const upgraded = await openDb(active);
     try {
       assert.deepEqual(upgraded.prepare("select version from agent_schema_meta").get(), { version: AGENT_SCHEMA_VERSION });
-      assert.deepEqual(businessData(upgraded), expected);
+      assert.deepEqual(businessData(upgraded, false), expectedHistory);
       createMessageSession(upgraded, { workspaceId: "a", id: "after-upgrade", title: "after upgrade", kind: "primary", visibility: "unlisted", createdAt: 100 });
       writeFileSync(path.join(active, artifactRelative), "after-upgrade fixture");
     } finally { upgraded.close(); }

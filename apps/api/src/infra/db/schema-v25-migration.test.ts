@@ -33,8 +33,10 @@ function v25(pending = 0) {
   `);
   return db;
 }
-function history(db: Database.Database) {
-  return ["workspaces", "agent_session", "workspace_session_tab_state", "agent_message", "agent_message_part", "agent_run", "agent_client_request", "session_run_state", "agent_archived_text_fts", "agent_text_part_fts_map"].map(table => ({
+function history(db: Database.Database, includeDerivedArchive = true) {
+  const tables = ["workspaces", "agent_session", "workspace_session_tab_state", "agent_message", "agent_message_part", "agent_run", "agent_client_request", "session_run_state"];
+  if (includeDerivedArchive) tables.push("agent_archived_text_fts", "agent_text_part_fts_map");
+  return tables.map(table => ({
     table, rows: (db.prepare(`select * from ${table} order by rowid`).all() as Record<string, unknown>[])
       .map(({ interactive_queue_enabled: _added, history_epoch: _epoch, compaction_commit_fingerprint: _fingerprint, ...row }) => row)
   }));
@@ -46,11 +48,12 @@ function schemaSnapshot(db: Database.Database) {
 for (const pending of [0, 1]) test(`v25 to v26 preserves history and old-run identity, pending=${pending}`, () => {
   const db = v25(pending);
   try {
-    const before = history(db);
+    const before = history(db, false);
     assert.doesNotThrow(() => assertAgentSchemaSupported(db));
     assert.deepEqual(initSchema(db), { fileCleanupPending: pending === 1 });
     assert.equal((db.prepare("select version from agent_schema_meta").get() as { version: number }).version, AGENT_SCHEMA_VERSION);
-    assert.deepEqual(history(db), before);
+    assert.deepEqual(history(db, false), before);
+    assert.deepEqual(db.prepare("select fts.text from agent_archived_text_fts fts join agent_text_part_fts_map map on map.fts_rowid = fts.rowid where map.part_id = 'part'").all(), [{ text: "preserved v25 history" }]);
     assert.deepEqual(db.prepare("select interactive_queue_enabled from agent_run").all(), [{ interactive_queue_enabled: 0 }]);
     // Existing runs are not falsely claimed as never-enqueued; S3 owns conservative recovery.
     assert.equal((db.prepare("select count(*) as n from agent_run_runtime_admission").get() as { n: number }).n, 0);
@@ -58,7 +61,7 @@ for (const pending of [0, 1]) test(`v25 to v26 preserves history and old-run ide
     const migrated = schemaSnapshot(db);
     initSchema(db);
     assert.deepEqual(schemaSnapshot(db), migrated);
-    assert.deepEqual(history(db), before);
+    assert.deepEqual(history(db, false), before);
     assert.deepEqual(db.pragma("foreign_key_check"), []);
   } finally { db.close(); }
 });

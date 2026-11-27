@@ -241,7 +241,7 @@ function toolArgsSchema(toolName: AgentContextToolName) {
       required: ["query"],
       additionalProperties: false,
       properties: {
-        query: { type: "string", minLength: 3 },
+        query: { type: "string", minLength: 1 },
         cursor: { type: "string", minLength: 1 },
         limit: { type: "integer", minimum: 1, maximum: 200, default: 50 },
       },
@@ -532,7 +532,8 @@ function toolDescription(toolName: AgentContextToolName) {
   if (toolName === "archive_search") {
     return [
       "Search completed high-value text outside the current compacted context.",
-      "query requires at least three characters; results are newest to oldest.",
+      "Chinese and English query words match as a phrase (adjacent and in order), not as a substring or search expression.",
+      "The query must be non-blank; original text results are newest to oldest.",
       "Use cursor only as returned by the previous call; never construct one.",
     ].join(" ");
   }

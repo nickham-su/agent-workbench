@@ -62,7 +62,6 @@ test("archive read/search are bounded by context root, paginate stably, and vali
   assert.ok(second.nextCursor);
   const results = archiveSearch(db, { workspaceId: "ws", sessionId: "session", query: "searchable", limit: 10 });
   assert.deepEqual(results.items.map((item) => item.messageId), ["two", "one"]);
-  assert.throws(() => archiveSearch(db, { workspaceId: "ws", sessionId: "session", query: "ab" }), (error: unknown) => error instanceof HttpError && error.code === "AGENT_ARCHIVE_QUERY_TOO_SHORT");
   assert.throws(() => archiveRead(db, { workspaceId: "ws", sessionId: "session", cursor: "forged" }), (error: unknown) => error instanceof HttpError && error.code === "AGENT_ARCHIVE_CURSOR_INVALID");
   db.close();
 });
@@ -78,29 +77,57 @@ test("archive 分页仅在确有后续项时返回 cursor", () => {
   const searchFirst = archiveSearch(db, { workspaceId: "ws", sessionId: "session", query: "search page", limit: 1 });
   assert.ok(searchFirst.nextCursor);
   const searchLast = archiveSearch(db, { workspaceId: "ws", sessionId: "session", query: "search page", cursor: searchFirst.nextCursor!, limit: 1 });
+  assert.deepEqual([...searchFirst.items, ...searchLast.items].map((item) => item.messageId), ["two", "one"]);
   assert.equal(searchLast.nextCursor, null);
   db.close();
 });
 
-test("archive search 将特殊字符作为普通文本且不泄露 FTS 错误", () => {
+test("archive search 支持短查询，通过分词索引返回原文且不生成摘要", (t) => {
   const db = fixture();
-  append(db, { id: "one", previous: null, revision: 0, text: "literal foo* alpha OR beta 中文\"词" });
+  t.after(() => db.close());
+  const text = "猫，测试  Worker!";
+  append(db, { id: "one", previous: null, revision: 0, text });
   append(db, { id: "current", previous: "one", revision: 1, text: "current" });
   commitCompactionMessageForTest(db, { id: "compact", workspaceId: "ws", sessionId: "session", expectedHeadMessageId: "current", expectedRevision: 2, textPartId: "compact-part", text: "summary", createdAt: 20 });
-  assert.deepEqual(archiveSearch(db, { workspaceId: "ws", sessionId: "session", query: "foo*" }).items.map((item) => item.messageId), ["one"]);
-  assert.deepEqual(archiveSearch(db, { workspaceId: "ws", sessionId: "session", query: "OR beta" }).items.map((item) => item.messageId), ["one"]);
-  assert.deepEqual(archiveSearch(db, { workspaceId: "ws", sessionId: "session", query: "中文\"词" }).items.map((item) => item.messageId), ["one"]);
-  assert.doesNotThrow(() => archiveSearch(db, { workspaceId: "ws", sessionId: "session", query: "(((" }));
+  for (const query of [" 猫 ", "测试", "测试 worker"]) {
+    assert.deepEqual(archiveSearch(db, { workspaceId: "ws", sessionId: "session", query }), {
+      items: [{ messageId: "one", messageDepth: 0, partId: "one-part", partPosition: 0, text }], nextCursor: null,
+    });
+  }
+});
+
+test("archive search 匹配字面短语，不将输入当作 FTS 表达式", () => {
+  const db = fixture();
+  append(db, { id: "one", previous: null, revision: 0, text: 'literal foo* alpha OR beta "term"' });
+  append(db, { id: "current", previous: "one", revision: 1, text: "current" });
+  commitCompactionMessageForTest(db, { id: "compact", workspaceId: "ws", sessionId: "session", expectedHeadMessageId: "current", expectedRevision: 2, textPartId: "compact-part", text: "summary", createdAt: 20 });
+  const find = (query: string) => archiveSearch(db, { workspaceId: "ws", sessionId: "session", query }).items.map((item) => item.messageId);
+  assert.deepEqual(find('"OR beta"'), ["one"]);
+  assert.deepEqual(find("foo OR absent"), []);
+  assert.deepEqual(find("fo*"), []);
+  assert.deepEqual(find("alpha beta"), []);
+  assert.deepEqual(find("beta alpha"), []);
   db.close();
 });
 
-test("archive search 将 NUL 识别为稳定的参数错误", () => {
+test("archive search 拒绝空白和 NUL", (t) => {
   const db = fixture();
-  assert.throws(
-    () => archiveSearch(db, { workspaceId: "ws", sessionId: "session", query: "abc\0def" }),
-    (error: unknown) => error instanceof HttpError && error.code === "AGENT_ARCHIVE_QUERY_INVALID" && error.statusCode === 400,
-  );
-  db.close();
+  t.after(() => db.close());
+  for (const query of [" \t\n", "abc\0def"]) {
+    assert.throws(() => archiveSearch(db, { workspaceId: "ws", sessionId: "session", query }),
+      (error: unknown) => error instanceof HttpError && error.code === "AGENT_ARCHIVE_QUERY_INVALID" && error.statusCode === 400);
+  }
+});
+
+test("archive search 无词查询返回空页，并保留会话和 cursor 校验", (t) => {
+  const db = fixture();
+  t.after(() => db.close());
+  append(db, { id: "one", previous: null, revision: 0, text: "..." });
+  commitCompactionMessageForTest(db, { id: "compact", workspaceId: "ws", sessionId: "session", expectedHeadMessageId: "one", expectedRevision: 1, textPartId: "compact-part", text: "summary", createdAt: 20 });
+  const input = { workspaceId: "ws", sessionId: "session", query: "(((" };
+  assert.deepEqual(archiveSearch(db, input), { items: [], nextCursor: null });
+  assert.throws(() => archiveSearch(db, { ...input, cursor: "forged" }), (error: unknown) => error instanceof HttpError && error.code === "AGENT_ARCHIVE_CURSOR_INVALID");
+  assert.throws(() => archiveSearch(db, { ...input, sessionId: "missing" }), (error: unknown) => error instanceof HttpError && error.statusCode === 404);
 });
 
 test("archive search 不将 FTS/map schema 故障伪装为 query 参数错误", () => {
@@ -119,11 +146,11 @@ test("archive search 不将 FTS/map schema 故障伪装为 query 参数错误", 
   }
 });
 
-test("archive pagination is complete, Chinese trigram matches, and shared history is only visible after compaction", () => {
+test("archive pagination is complete and shared history is only visible after compaction", () => {
   const db = fixture();
-  append(db, { id: "one", previous: null, revision: 0, text: "共享中文检索一" });
-  append(db, { id: "two", previous: "one", revision: 1, text: "共享中文检索二" });
-  append(db, { id: "three", previous: "two", revision: 2, text: "共享中文检索三" });
+  append(db, { id: "one", previous: null, revision: 0, text: "shared archive one" });
+  append(db, { id: "two", previous: "one", revision: 1, text: "shared archive two" });
+  append(db, { id: "three", previous: "two", revision: 2, text: "shared archive three" });
   append(db, { id: "four", previous: "three", revision: 3, text: "当前上下文" });
   createMessageSession(db, {
     id: "uncompacted", workspaceId: "ws", title: "Uncompacted", kind: "primary",
@@ -146,12 +173,12 @@ test("archive pagination is complete, Chinese trigram matches, and shared histor
   const searchIds: string[] = [];
   let searchCursor: string | undefined;
   do {
-    const page = archiveSearch(db, { workspaceId: "ws", sessionId: "session", query: "中文检索", cursor: searchCursor, limit: 1 });
+    const page = archiveSearch(db, { workspaceId: "ws", sessionId: "session", query: "shared archive", cursor: searchCursor, limit: 1 });
     searchIds.push(...page.items.map((item) => item.messageId));
     searchCursor = page.nextCursor ?? undefined;
   } while (searchCursor);
   assert.deepEqual(searchIds, ["three", "two", "one"]);
-  assert.deepEqual(archiveSearch(db, { workspaceId: "ws", sessionId: "uncompacted", query: "中文检索" }).items, []);
+  assert.deepEqual(archiveSearch(db, { workspaceId: "ws", sessionId: "uncompacted", query: "shared archive" }).items, []);
   db.close();
 });
 

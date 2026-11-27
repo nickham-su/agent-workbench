@@ -27,10 +27,12 @@ test("archive builtin tools use current run workspace/session and preserve opaqu
   } as unknown as AgentApiClient;
   const provider = new BuiltinToolProvider();
   assert.deepEqual(await provider.execute("archive_read", { cursor: "opaque", limit: 2 }, context(apiClient)), { items: [], nextCursor: "next" });
-  assert.deepEqual(await provider.execute("archive_search", { query: "中文检索", cursor: "opaque-2", limit: 3 }, context(apiClient)), { items: [], nextCursor: null });
+  assert.deepEqual(await provider.execute("archive_search", { query: " 字 ", cursor: "opaque-2", limit: 3 }, context(apiClient)), { items: [], nextCursor: null });
+  await provider.execute("archive_search", { query: "ab" }, context(apiClient));
+  await assert.rejects(() => provider.execute("archive_search", { query: " \t " }, context(apiClient)), /must be a non-empty string/);
   assert.deepEqual(calls, [
     { workspaceId: "ws", sessionId: "session", cursor: "opaque", limit: 2 },
-    { workspaceId: "ws", sessionId: "session", query: "中文检索", cursor: "opaque-2", limit: 3 },
+    { workspaceId: "ws", sessionId: "session", query: "字", cursor: "opaque-2", limit: 3 },
+    { workspaceId: "ws", sessionId: "session", query: "ab" },
   ]);
-  await assert.rejects(() => provider.execute("archive_search", { query: "ab" }, context(apiClient)), /at least 3 characters/);
 });
