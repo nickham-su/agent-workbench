@@ -7,7 +7,7 @@ import { materializePrimaryBlocks } from "./primary-materializer.js";
 import { addAssistantReplay, testProfile, testSource } from "./test-fixtures.js";
 
 function plannedSource() {
-  return testSource({ texts: ["old ".repeat(14_000), "recent ".repeat(6_000), "trigger"] });
+  return testSource({ texts: ["old ".repeat(14_000), "recent ".repeat(9_000), "trigger"] });
 }
 
 test("planner freezes the complete source split, costs, coordinates and non-wire plan identity", () => {
@@ -31,21 +31,36 @@ test("planner freezes the complete source split, costs, coordinates and non-wire
   assert.equal(JSON.stringify(result.plan).includes("attachment_ref"), false);
 });
 
-test("planner enforces exact 20k boundary and rejects 20,001 tail", () => {
-  const exact = testSource({ texts: ["prefix", "x".repeat(54_489)] });
-  const exactTail = materializePrimaryBlocks({ source: exact, profile: testProfile })[1]!;
-  assert.equal(estimatePrimaryMaterializedBlock(exactTail).estimatedTokens, 20_000);
-  const exactResult = planCompaction({ source: exact, profile: testProfile });
-  assert.equal(exactResult.kind, "planned");
-  if (exactResult.kind === "planned") assert.deepEqual(exactResult.plan.retainedSourceBlockIds, ["m2"]);
+test("planner keeps the complete block that first crosses the 20k target", () => {
+  const source = testSource({ texts: ["prefix", "older retained".repeat(2_500), "latest".repeat(5_000)] });
+  const costs = materializePrimaryBlocks({ source, profile: testProfile }).map(block => estimatePrimaryMaterializedBlock(block).estimatedTokens);
+  assert.ok(costs[2]! < 20_000);
+  assert.ok(costs[1]! + costs[2]! > 20_000);
 
-  const oversizedTail = testSource({ texts: ["prefix", "x".repeat(54_490)] });
-  const oversizedPrimary = materializePrimaryBlocks({ source: oversizedTail, profile: testProfile })[1]!;
-  assert.equal(estimatePrimaryMaterializedBlock(oversizedPrimary).estimatedTokens, 20_001);
-  assert.deepEqual(planCompaction({ source: oversizedTail, profile: testProfile }), {
-    kind: "retained_tail_unavailable",
-    reason: "budget",
-  });
+  const result = planCompaction({ source, profile: testProfile });
+  assert.equal(result.kind, "planned");
+  if (result.kind !== "planned") return;
+  assert.deepEqual(result.plan.prefixSourceBlockIds, ["m1"]);
+  assert.deepEqual(result.plan.retainedSourceBlockIds, ["m2", "m3"]);
+  assert.equal(result.plan.estimatedRetainedCost, costs[1]! + costs[2]!);
+});
+
+test("planner keeps looking when the current tail costs exactly 20k", () => {
+  const source = testSource({ texts: ["prefix", "crossing block", "x".repeat(54_489)] });
+  const latest = materializePrimaryBlocks({ source, profile: testProfile })[2]!;
+  assert.equal(estimatePrimaryMaterializedBlock(latest).estimatedTokens, 20_000);
+
+  const result = planCompaction({ source, profile: testProfile });
+  assert.equal(result.kind, "planned");
+  if (result.kind !== "planned") return;
+  assert.deepEqual(result.plan.prefixSourceBlockIds, ["m1"]);
+  assert.deepEqual(result.plan.retainedSourceBlockIds, ["m2", "m3"]);
+  assert.ok(result.plan.estimatedRetainedCost > 20_000);
+});
+
+test("planner reports no effective prefix if the crossing block is the oldest", () => {
+  const source = testSource({ texts: ["x".repeat(30_000), "y".repeat(30_000)] });
+  assert.deepEqual(planCompaction({ source, profile: testProfile }), { kind: "no_prefix", reason: "no_effective_prefix" });
 });
 
 test("planner blocks pending source before materialization", () => {
@@ -59,7 +74,7 @@ test("planner blocks pending source before materialization", () => {
 
 test("planner retains a recent user image under the ordinary tail budget", () => {
   const small = planCompaction({
-    source: testSource({ texts: ["old ".repeat(14_000), "recent", "trigger"], mediaTrigger: true }),
+    source: testSource({ texts: ["old ".repeat(14_000), "recent ".repeat(9_000), "trigger"], mediaTrigger: true }),
     profile: testProfile,
   });
   assert.equal(small.kind, "planned");
@@ -80,9 +95,9 @@ test("planner can summarize a user image before a long completed tool loop", () 
   const result = planCompaction({ source, profile: testProfile });
   assert.equal(result.kind, "planned");
   if (result.kind !== "planned") return;
-  assert.deepEqual(result.plan.prefixSourceBlockIds, ["m1", "m2", "m3"]);
-  assert.deepEqual(result.plan.retainedSourceBlockIds, ["m4", "m5"]);
-  assert.ok(result.plan.estimatedRetainedCost <= 20_000);
+  assert.deepEqual(result.plan.prefixSourceBlockIds, ["m1", "m2"]);
+  assert.deepEqual(result.plan.retainedSourceBlockIds, ["m3", "m4", "m5"]);
+  assert.ok(result.plan.estimatedRetainedCost > 20_000);
   const imageSummary = result.summaryBlocks.find(block => block.sourceBlockId === "m1");
   assert.match(JSON.stringify(imageSummary), /Image path: repo\/screen\.png; contents not included in summary/);
   assert.equal(JSON.stringify(imageSummary).includes("attachment_ref"), false);
@@ -91,13 +106,15 @@ test("planner can summarize a user image before a long completed tool loop", () 
   assert.equal(planCompaction({ source, profile: testProfile }).kind, "planned");
 });
 
-test("planner handles an oversized latest block identically with or without a user image", () => {
+test("planner preserves an oversized latest block with or without a user image", () => {
   for (const mediaTrigger of [false, true]) {
-    const oversized = testSource({ texts: ["old", "trigger ".repeat(15_000)], mediaTrigger });
-    assert.deepEqual(planCompaction({ source: oversized, profile: testProfile }), {
-      kind: "retained_tail_unavailable",
-      reason: "budget",
-    });
+    const source = testSource({ texts: ["old", "trigger ".repeat(15_000)], mediaTrigger });
+    const result = planCompaction({ source, profile: testProfile });
+    assert.equal(result.kind, "planned");
+    if (result.kind !== "planned") continue;
+    assert.deepEqual(result.plan.prefixSourceBlockIds, ["m1"]);
+    assert.deepEqual(result.plan.retainedSourceBlockIds, ["m2"]);
+    assert.ok(result.plan.estimatedRetainedCost > 20_000);
   }
 });
 
@@ -125,13 +142,25 @@ test("planner gives zero cost and no retained eligibility to projection-empty bl
   assert.deepEqual(compatible, { kind: "no_prefix", reason: "no_effective_prefix" });
 });
 
-test("assistant retained-start capability is derived from profile adapter semantics", () => {
-  const source = testSource({ texts: ["old ".repeat(14_000), "assistant output"], types: ["user", "assistant"] });
+test("planner extends an over-target assistant tail when the adapter requires a user start", () => {
+  const source = testSource({ texts: ["older context", "user context", "x".repeat(60_000)], types: ["user", "user", "assistant"] });
   const official = planCompaction({ source, profile: testProfile });
   assert.equal(official.kind, "planned");
+  if (official.kind === "planned") assert.deepEqual(official.plan.retainedSourceBlockIds, ["m3"]);
+
   const compatibleProfile = { ...testProfile, provider: { ...testProfile.provider, npm: "@ai-sdk/openai-compatible" as const } };
   const compatible = planCompaction({ source, profile: compatibleProfile });
-  assert.equal(compatible.kind, "retained_tail_unavailable");
+  assert.equal(compatible.kind, "planned");
+  if (compatible.kind !== "planned") return;
+  assert.deepEqual(compatible.plan.prefixSourceBlockIds, ["m1"]);
+  assert.deepEqual(compatible.plan.retainedSourceBlockIds, ["m2", "m3"]);
+  assert.ok(compatible.plan.estimatedRetainedCost > 20_000);
+});
+
+test("planner still reports an invalid start when no legal retained anchor exists", () => {
+  const source = testSource({ texts: ["assistant output"], types: ["assistant"] });
+  const profile = { ...testProfile, provider: { ...testProfile.provider, npm: "@ai-sdk/openai-compatible" as const } };
+  assert.deepEqual(planCompaction({ source, profile }), { kind: "retained_tail_unavailable", reason: "invalid_start" });
 });
 
 test("profile fingerprint changes only with normalized profile semantics", () => {
@@ -158,7 +187,7 @@ test("current Run receipt ownership does not pin ordinary historical input befor
 });
 
 test("all ordinary visible inputs are included in compaction planning", () => {
-  const source = testSource({ texts: ["old ".repeat(14_000), "ordinary history", "recent ".repeat(6_000), "trigger"] });
+  const source = testSource({ texts: ["old ".repeat(14_000), "ordinary history", "recent ".repeat(9_000), "trigger"] });
   source.interactiveInput = { version: AGENT_QUEUE_INPUT_POLICY_VERSION, interactive: true, inputReceiptIds: [],
     inputs: [{ receiptId: "receipt", messageId: "m2", currentRunInput: false, attachments: [] }] };
   const result = planCompaction({ source, profile: testProfile });

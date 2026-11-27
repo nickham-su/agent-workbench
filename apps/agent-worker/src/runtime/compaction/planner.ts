@@ -82,13 +82,10 @@ export function planCompaction({ source, profile }: { source: CompactionSource; 
   let total = 0;
   let firstCandidate = retainableOriginal.length;
   for (let cursor = retainableOriginal.length - 1; cursor >= 0; cursor -= 1) {
-    const candidate = retainableOriginal[cursor]!;
-    if (total + candidate.estimatedTokens > COMPACTION_KEEP_RECENT_TOKENS) break;
-    total += candidate.estimatedTokens;
+    total += retainableOriginal[cursor]!.estimatedTokens;
     firstCandidate = cursor;
-  }
-  if (firstCandidate === retainableOriginal.length) {
-    return { kind: "retained_tail_unavailable", reason: "budget" };
+    // Keep the whole block that crosses the target; this is not a size limit.
+    if (total > COMPACTION_KEEP_RECENT_TOKENS) break;
   }
 
   let retained = retainableOriginal.slice(firstCandidate);
@@ -98,7 +95,6 @@ export function planCompaction({ source, profile }: { source: CompactionSource; 
     if (legalIndex < 0) return { kind: "retained_tail_unavailable", reason: "invalid_start" };
     retained = retainableOriginal.slice(legalIndex);
     total = retained.reduce((sum, block) => sum + block.estimatedTokens, 0);
-    if (total > COMPACTION_KEEP_RECENT_TOKENS) return { kind: "retained_tail_unavailable", reason: "budget" };
   }
 
   const retainedIds = new Set(retained.map((block) => block.primary.sourceBlockId));

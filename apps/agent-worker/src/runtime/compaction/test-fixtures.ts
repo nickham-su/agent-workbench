@@ -106,6 +106,11 @@ export function testSource(input?: {
   } satisfies CompactionSource;
 }
 
+export function testPlannableSource(): CompactionSource {
+  // The latest block crosses the target by itself, leaving an older prefix to summarize.
+  return testSource({ texts: ["x".repeat(100_000), "recent ".repeat(9_000)] });
+}
+
 export function addAssistantReplay(block: SourceBlock, npm: "@ai-sdk/openai" | "@ai-sdk/deepseek" | "@ai-sdk/moonshotai") {
   const text = block.message.parts.find((part) => part.type === "text")!;
   const base = { messageId: block.message.id, updatedRevision: 1, createdAt: 0, updatedAt: 0 };

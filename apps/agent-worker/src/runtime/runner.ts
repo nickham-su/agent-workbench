@@ -4169,9 +4169,7 @@ export class AgentRunner {
         if (compacted.kind === "skipped") {
           await finishOnce({
             status: "completed",
-            code: compacted.reason === "no_prefix" ? "compaction_not_needed"
-              : compacted.reason === "oversized_tail" ? "compaction_oversized_tail"
-              : "compaction_no_progress",
+            code: compacted.reason === "no_prefix" ? "compaction_not_needed" : "compaction_no_progress",
             detail: null,
           });
           return;

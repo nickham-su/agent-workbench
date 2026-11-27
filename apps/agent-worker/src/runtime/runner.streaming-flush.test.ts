@@ -7,7 +7,7 @@ import type { streamText } from "ai";
 import { AI_SDK_REDACTED_HEADER_VALUE } from "@agent-workbench/shared/llm-ai-sdk-call-settings";
 import { AgentRunner, ControlWritePermanentError } from "./runner.js";
 import { InternalRpcHttpError, InternalRpcInvalidResponseError, InternalRpcNetworkError } from "./apiClient.js";
-import { testProfile, testSource } from "./compaction/test-fixtures.js";
+import { testPlannableSource, testProfile } from "./compaction/test-fixtures.js";
 
 type StreamChunk =
   | { type: "text-delta"; text: string }
@@ -819,7 +819,7 @@ test("only manual compaction publishes a retry notice, containing just attempt a
         runtime: { ...testProfile.runtime, modelRequestMaxRetries: 1 },
       } as any, onNoticeRpc: (options) => { noticeRpcOptions.push(options); } });
       const api = (harness.runner as any).apiClient;
-      api.getCompactionSource = async () => testSource({ texts: ["x".repeat(100_000), "recent"] });
+      api.getCompactionSource = async () => testPlannableSource();
       api.commitCompactionWithTerminalIntent = async (request: { messageId: string }) => ({ result: "updated", summaryMessageId: request.messageId });
       let calls = 0;
       (harness.runner as any).generateSingleCallSummary = async () => {
@@ -853,7 +853,7 @@ test("compaction notices are best-effort: permanent and transient notice errors 
         noticeResults: [failure],
       });
       const api = (harness.runner as any).apiClient;
-      api.getCompactionSource = async () => testSource({ texts: ["x".repeat(100_000), "recent"] });
+      api.getCompactionSource = async () => testPlannableSource();
       let attempts = 0;
       (harness.runner as any).generateSingleCallSummary = async () => {
         attempts += 1;
@@ -879,7 +879,7 @@ test("compaction notice fence loss is not silently ignored", async () => {
       noticeResults: [{ result: "ignored" }],
     });
     const api = (harness.runner as any).apiClient;
-    api.getCompactionSource = async () => testSource({ texts: ["x".repeat(100_000), "recent"] });
+    api.getCompactionSource = async () => testPlannableSource();
     let attempts = 0;
     (harness.runner as any).generateSingleCallSummary = async () => { attempts += 1; throw new Error("summary failed"); };
     await (harness.runner as any).processRun({ ...baseRun(), runKind: "manual_compaction" }, new AbortController().signal);

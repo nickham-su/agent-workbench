@@ -144,11 +144,11 @@ export type CompactionPlanResult =
   | { kind: "planned"; plan: FrozenCompactionPlan; summaryBlocks: SummaryInputBlock[]; retainedBlocks: PrimaryMaterializedBlock[] }
   | { kind: "no_prefix"; reason: "no_effective_prefix" | "projection_empty" }
   | { kind: "blocked"; reason: "pending_tool_execution"; pendingBoundary: NonNullable<CompactionSource["pendingBoundary"]> }
-  | { kind: "retained_tail_unavailable"; reason: "budget" | "invalid_start" | "full_mode_requires_execution" };
+  | { kind: "retained_tail_unavailable"; reason: "invalid_start" | "full_mode_requires_execution" };
 
 export type CompactionExecutionResult =
   | { kind: "committed"; summaryMessageId: string; plan: FrozenCompactionPlan }
-  | { kind: "skipped"; reason: "no_prefix" | "no_progress" | "oversized_tail" | "cas_conflict" }
+  | { kind: "skipped"; reason: "no_prefix" | "no_progress" | "cas_conflict" }
   | { kind: "blocked"; reason: "pending_tool_execution" }
   | { kind: "unavailable"; reason: "transient" | "deadline" | "commit_response_loss" }
   | { kind: "failed"; reason: "provider" | "control" | "data_invariant" | "cancelled" | "commit_outcome_uncertain" };

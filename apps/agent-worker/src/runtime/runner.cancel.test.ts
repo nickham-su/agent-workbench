@@ -282,11 +282,11 @@ test("cancelled caller with uncertain manual commit does not select a conflictin
   assert.equal(convergences, 0);
 });
 
-test("manual unavailable/deadline 与 oversized tail 使用稳定 compaction 终态码", async () => {
+test("manual unavailable/deadline 与无可压缩前缀使用稳定 compaction 终态码", async () => {
   for (const [compacted, expectedCode] of [
     [{ kind: "unavailable", reason: "transient" }, "compaction_provider_unavailable"],
     [{ kind: "unavailable", reason: "deadline" }, "compaction_provider_unavailable"],
-    [{ kind: "skipped", reason: "oversized_tail" }, "compaction_oversized_tail"],
+    [{ kind: "skipped", reason: "no_prefix" }, "compaction_not_needed"],
   ] as const) {
     const terminalCodes: string[] = [];
     const apiClient = {

@@ -6,8 +6,8 @@ import { materializeSummaryInputBlock } from "./summary-input-materializer.js";
 import { summaryInputToModelMessages } from "./summary-input-to-model-messages.js";
 import { testProfile, testSource } from "./test-fixtures.js";
 
-function imageSource(originRunId = "run") {
-  const source = testSource({ texts: ["question", "", "latest text"], types: ["user", "assistant", "user"], triggerIndex: null });
+function imageSource(originRunId = "run", latestText = "latest text") {
+  const source = testSource({ texts: ["question", "", latestText], types: ["user", "assistant", "user"], triggerIndex: null });
   const block = source.blocks[1]!;
   block.message.originRunId = originRunId;
   block.physical.originRunId = originRunId;
@@ -48,7 +48,7 @@ test("prior Run tool image becomes path text with the original callId", () => {
 });
 
 test("oversized earlier tool image call enters the summary prefix", () => {
-  const source = imageSource();
+  const source = imageSource("run", "latest text ".repeat(5_000));
   const block = source.blocks[1]!;
   const part = block.message.parts[0]!;
   if (part.type !== "tool_call") throw new Error("invalid test fixture");

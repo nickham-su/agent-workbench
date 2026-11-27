@@ -15,7 +15,9 @@
 → 摘要提交后新增消息
 ```
 
-尾部目标预算固定为 20,000 EstimatorV1 tokens。摘要只覆盖 B 之前的前缀 A。
+尾部从最新可保留原文块往前逐块纳入，首次**超过** 20,000 EstimatorV1 tokens 时停止，并保留跨线块；恰好等于时继续，直至下一个块或到头。若起点不合法，继续向前补到最近的合法起点，不设置尾部硬上限。摘要只覆盖 B 之前的前缀 A；没有可摘要的有效原文时跳过。
+
+以上为手动和后台压缩共用的现行尾部算法；本文档集其余章节中的 20k 硬限制与超限跳过为原设计记录。`compaction_oversized_tail` 保留用于对外兼容，不再由现行规划产生。
 
 ## 核心结论
 
@@ -34,7 +36,7 @@
 - 空Assistant由Worker在提交前依本地计数选择：前N-1次普通完成，第N次阈值完成走原子terminal Assistant入口。
 - 摘要始终使用选定模型处理完整旧前缀，不再分片或切换模型；额外重试次数由 `modelRequestMaxRetries` 决定，不另设 30/60 总请求预算。
 - 摘要调用的所有抛错都按模型重试次数退避；耗尽后自动压缩使所属对话 Run 失败，手动压缩也失败。
-- 当前 trigger 媒体必须留在 B；无法在20k内保留时 proactive 跳过，manual 返回明确结果。
+- 原设计曾要求当前 trigger 媒体必须留在 B，并在无法于 20k 内保留时跳过；现行规划按上述尾部算法选择原文。
 - terminal result 属于 `agent_run`，不属于 `session_run_state`。全局 registry 冻结 runKind/status/code 合法组合；旧completeRun契约/端点/Client方法不保留。
 - `convergeRunTerminal`只读intended，在一个事务内按workspace/session/run origin收敛Message、ToolExecution、Session revision、Run终态和session_run_state；返回`transitioned`或`already_converged`及finalStatus。completed存在非终态产物即失败；failed/cancelled收敛streaming Assistant与queued/running ToolExecution，后两类转为终态时`completedAt=convergence.updatedAt`，保留startedAt且不伪造result/error。
 - 每次convergence成功或一致重放均清除runId的prompt static cache；仅`transitioned`发布既有`agent.run.completed.v1`。事件是best-effort内存SSE：发布失败不回滚数据库、记录错误，重放不补发且本次不引入outbox。

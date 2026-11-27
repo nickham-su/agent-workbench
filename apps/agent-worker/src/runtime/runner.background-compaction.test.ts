@@ -46,7 +46,7 @@ function fixture(options: { retries?: number; timeout?: number; concurrency?: nu
       messages: [{ role: "user", content: "old projection" }], tools: [], pendingTools: [], system: "main system",
       historyEpoch: 0, headMessageId: "m2", sessionRevision: 7, uiLocale: "en-US", lastResponseTotalTokens: null, workspaceRepoNames: [], externalSkills: [],
     } as PromptContext,
-    source: testSource({ texts: ["history ".repeat(20_000), "retained original"] }),
+    source: testSource({ texts: ["history ".repeat(20_000), "retained original ".repeat(3_200)] }),
     summarize: async () => ({ text: "new summary" }),
     commit: async (request: Commit): Promise<{ result: string; summaryMessageId: string | null }> => {
       apply(request);
@@ -371,7 +371,7 @@ for (const changed of ["model", "adapter", "unchanged"] as const) test(`real mai
   const anchor = f.source.blocks[1]!;
   const providerReplay = { version: 1 as const,
     provider: { npm: "@ai-sdk/openai" as const, api: "responses" as const, providerId: "openai", model: "gpt-5" },
-    item: { type: "reasoning" as const, itemId: "retained-replay", encryptedContent: "fixture-opaque-history" } };
+    item: { type: "reasoning" as const, itemId: "retained-replay", encryptedContent: "fixture-opaque-history".repeat(4_000) } };
   const reason = { ...anchor.message.parts[0]!, type: "reasoning" as const, text: "" };
   anchor.message.parts = [reason];
   anchor.providerReplay = [{ partId: reason.id, envelope: providerReplay }];
@@ -419,7 +419,8 @@ for (const changed of ["model", "adapter", "unchanged"] as const) test(`real mai
   assert.equal(new URL(url).pathname, "/responses");
   assert.equal(body.model, "gpt-5");
   const wireInput = JSON.stringify(body.input);
-  assert.match(wireInput, /"encrypted_content":"fixture-opaque-history"/);
+  const replayItem = (body.input as Array<{ id?: string; encrypted_content?: string }>).find(item => item.id === providerReplay.item.itemId);
+  assert.ok(replayItem?.encrypted_content === providerReplay.item.encryptedContent, "retained replay content must be unchanged");
   assert.match(wireInput, /most recent User/);
   assert.match(wireInput, matching ? /new summary/ : /old prefix/);
   assert.doesNotMatch(wireInput, matching ? /old prefix/ : /new summary/);

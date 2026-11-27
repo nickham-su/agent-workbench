@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { InternalRpcHttpError, InternalRpcNetworkError } from "../apiClient.js";
 import { CompactionExecutor, type CompactionExecutorDependencies } from "./executor.js";
-import { testProfile, testSource } from "./test-fixtures.js";
+import { testPlannableSource, testProfile } from "./test-fixtures.js";
 
 type Sleep = NonNullable<CompactionExecutorDependencies["commitRetrySleep"]>;
 type Commit = CompactionExecutorDependencies["apiClient"]["commitCompactionWithTerminalIntent"];
@@ -35,7 +35,7 @@ function fixture(seams: Seams = {}, input: {
     ...seams,
     apiClient: {
       async getExecutionProfile() { return profile; },
-      async getCompactionSource() { return testSource({ texts: ["x".repeat(100_000), "recent"] }); },
+      async getCompactionSource() { return testPlannableSource(); },
       async commitCompactionWithTerminalIntent(request: CommitRequest, options: CallOptions) {
         requests.push(request);
         commitOptions.push(options);

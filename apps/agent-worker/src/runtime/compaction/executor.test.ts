@@ -4,7 +4,7 @@ import { getPromptText } from "@agent-workbench/shared/prompts";
 import { ApiConflictError, InternalRpcHttpError, InternalRpcInvalidResponseError, InternalRpcNetworkError, InternalRpcTimeoutError } from "../apiClient.js";
 import type { ExecutionProfile } from "../apiClient.js";
 import { CompactionExecutor, CompactionNoticeFenceLostError, CompactionWorkDeadlineExceededError } from "./executor.js";
-import { addAssistantReplay, testProfile, testSource } from "./test-fixtures.js";
+import { addAssistantReplay, testPlannableSource, testProfile, testSource } from "./test-fixtures.js";
 
 function createExecutor(input?: {
   source?: ReturnType<typeof testSource>;
@@ -108,7 +108,7 @@ test("executor summarizes an old user image and commits after a long completed t
   assert.equal(summaryInput.includes("attachment_ref"), false);
   assert.equal(summaryInput.includes("PRIVATE_ENCRYPTED_REPLAY"), false);
   assert.equal(requests.length, 1);
-  assert.equal(requests[0]!.retainedFromMessageId, "m4");
+  assert.equal(requests[0]!.retainedFromMessageId, "m3");
   assert.equal(requests[0]!.summaryText, "brief summary");
   assert.deepEqual(source, original);
 });
@@ -126,7 +126,7 @@ test("frozen background generation projects sanitized image history without refe
   const frozen = await executor.freeze(args, { headMessageId: source.headMessageId, sessionRevision: source.sessionRevision }, args.abortSignal);
   assert.ok(frozen && !("outcome" in frozen));
   const candidate = await executor.generateFromFrozen(frozen, args.profile, Date.now() + 10_000, args.abortSignal);
-  assert.equal(candidate?.retainedFromMessageId, "m4");
+  assert.equal(candidate?.retainedFromMessageId, "m3");
   assert.equal(candidate?.summaryText, "brief summary");
   assert.equal(candidate?.chinesePrompt, true);
   const messages = summaries[0]!.messages as Array<{ role: string; content: string }>;
@@ -138,18 +138,32 @@ test("frozen background generation projects sanitized image history without refe
   assert.deepEqual(requests, []);
 });
 
-test("executor classifies an oversized latest block normally even when it contains a user image", async () => {
+test("executor summarizes only the old prefix even when the latest block exceeds the target", async () => {
   for (const mediaTrigger of [false, true]) {
-    const source = testSource({ texts: ["old", "trigger ".repeat(15_000)], mediaTrigger });
+    const old = "old context ".repeat(100);
+    const latest = "latest context ".repeat(15_000);
+    const source = testSource({ texts: [old, latest], mediaTrigger });
     const { executor, requests, summaries } = createExecutor({ source });
-    assert.deepEqual(await executor.executeManual({ ...args }), { kind: "skipped", reason: "oversized_tail" });
-    assert.equal(summaries.length, 0);
-    assert.equal(requests.length, 0);
+    const result = await executor.executeManual({ ...args });
+    assert.equal(result.kind, "committed");
+    assert.equal(summaries.length, 1);
+    assert.ok(JSON.stringify(summaries[0]!.messages).includes(old));
+    assert.ok(!JSON.stringify(summaries[0]!.messages).includes("latest context"));
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0]?.retainedFromMessageId, "m2");
   }
 });
 
+test("executor does not summarize or commit when reaching the target retains all original blocks", async () => {
+  const source = testSource({ texts: ["x".repeat(30_000), "y".repeat(30_000)] });
+  const { executor, requests, summaries } = createExecutor({ source });
+  assert.deepEqual(await executor.executeManual({ ...args }), { kind: "skipped", reason: "no_prefix" });
+  assert.equal(summaries.length, 0);
+  assert.equal(requests.length, 0);
+});
+
 test("executor consumes only frozen compaction source, summaries sanitized SummaryInput, and atomically commits retained anchor", async () => {
-  const source = testSource({ texts: ["x".repeat(100_000), "recent"] });
+  const source = testPlannableSource();
   const { executor, requests, summaries } = createExecutor({ source });
   const result = await executor.executeManual({ ...args });
 
@@ -167,7 +181,7 @@ test("executor consumes only frozen compaction source, summaries sanitized Summa
 
 for (const npm of ["@ai-sdk/openai", "@ai-sdk/deepseek", "@ai-sdk/moonshotai"] as const) {
   test(`${npm} replay completes manual compaction across summary prefix and retained tail`, async () => {
-    const source = testSource({ texts: ["x".repeat(100_000), "recent user", "recent answer"], types: ["assistant", "user", "assistant"] });
+    const source = testSource({ texts: ["x".repeat(100_000), "recent user ".repeat(5_000), "recent answer"], types: ["assistant", "user", "assistant"] });
     addAssistantReplay(source.blocks[0]!, npm);
     addAssistantReplay(source.blocks[2]!, npm);
     const original = structuredClone(source);
@@ -227,7 +241,7 @@ test("compaction data-invariant diagnostics contain controlled reasons, never so
 
 test("manual compaction appends the Run locale prompt as the final user message", async () => {
   for (const uiLocale of ["zh-CN", "en-US", null] as const) {
-    const source = { ...testSource({ texts: ["x".repeat(100_000), "recent"] }), uiLocale };
+    const source = { ...testPlannableSource(), uiLocale };
     const { executor, summaries } = createExecutor({ source });
     const result = await executor.executeManual({ ...args });
     assert.equal(result.kind, "committed");
@@ -247,7 +261,7 @@ test("manual compaction appends the Run locale prompt as the final user message"
 });
 
 test("executor skips no-progress summary without a write", async () => {
-  const { executor, requests } = createExecutor({ source: testSource({ texts: ["x".repeat(100_000), "recent"] }), summary: "x".repeat(200_000) });
+  const { executor, requests } = createExecutor({ source: testPlannableSource(), summary: "x".repeat(200_000) });
   const result = await executor.executeManual({ ...args });
   assert.deepEqual(result, { kind: "skipped", reason: "no_progress" });
   assert.equal(requests.length, 0);
@@ -255,7 +269,7 @@ test("executor skips no-progress summary without a write", async () => {
 
 test("manual compaction replans only once after a definitive CAS conflict", async () => {
   let attempts = 0;
-  const source = testSource({ texts: ["x".repeat(100_000), "recent"] });
+  const source = testPlannableSource();
   const manual = createExecutor({
     source,
     commit: async (request) => {
@@ -276,7 +290,7 @@ test("first legacy retained-anchor rejection allows one legacy manual replan", a
     let sources = 0;
     let confirmations = 0;
     const { executor, requests, summaries } = createExecutor({
-      source: testSource({ texts: ["x".repeat(100_000), "recent"] }),
+      source: testPlannableSource(),
       onGetCompactionSource: () => { sources += 1; },
       commit: async request => {
         assert.equal(Object.hasOwn(request, "candidate"), false);
@@ -303,7 +317,7 @@ test("CAS replan 清除上一轮 commit 状态，第二轮发送前 deadline 是
   let commitCalls = 0;
   let confirmations = 0;
   const { executor } = createExecutor({
-    source: testSource({ texts: ["x".repeat(100_000), "recent"] }),
+    source: testPlannableSource(),
     nowMs: () => now,
     manualDeadlineMs: 100,
     commit: async () => {
@@ -335,7 +349,7 @@ test("definitive CAS conflict or ignored commit after deadline cannot skip or re
     let commits = 0;
     let confirmations = 0;
     const { executor, summaries } = createExecutor({
-      source: testSource({ texts: ["x".repeat(100_000), "recent"] }),
+      source: testPlannableSource(),
       nowMs: () => now,
       manualDeadlineMs: 100,
       commit: async () => {
@@ -359,7 +373,7 @@ test("caller cancellation takes priority over a late definitive CAS conflict", a
   let now = 0;
   const controller = new AbortController();
   const { executor } = createExecutor({
-    source: testSource({ texts: ["x".repeat(100_000), "recent"] }),
+    source: testPlannableSource(),
     nowMs: () => now,
     manualDeadlineMs: 100,
     commit: async () => { now = 100; controller.abort(); throw new ApiConflictError("conflict"); },
@@ -368,7 +382,7 @@ test("caller cancellation takes priority over a late definitive CAS conflict", a
 });
 
 test("manual CAS retry stops after one replan or when its profile changes", async () => {
-  const source = testSource({ texts: ["x".repeat(100_000), "recent"] });
+  const source = testPlannableSource();
   const first = createExecutor({ source, commit: async () => { throw new ApiConflictError("conflict"); } });
   assert.deepEqual(await first.executor.executeManual({ ...args }), { kind: "skipped", reason: "cas_conflict" });
   assert.equal(first.requests.length, 2);
@@ -414,7 +428,7 @@ test("manual 的总 deadline 使用单次请求超时配置", async () => {
     const { executor } = createExecutor({
       profile,
       nowMs: () => now,
-      source: testSource({ texts: ["x".repeat(100_000), "recent"] }),
+      source: testPlannableSource(),
       onGetExecutionProfile: (options) => observedTimeouts.push(options.timeoutMs),
       onGetCompactionSource: (options) => {
         observedTimeouts.push(options.timeoutMs);
@@ -434,7 +448,7 @@ test("summary resolves normally after the work deadline: empty and no-progress t
   for (const summary of ["", "x".repeat(200_000)]) {
     let now = 0;
     const { executor, requests, summaries } = createExecutor({
-      source: testSource({ texts: ["x".repeat(100_000), "recent"] }),
+      source: testPlannableSource(),
       nowMs: () => now,
       manualDeadlineMs: 100,
       generateSummary: async () => {
@@ -506,7 +520,7 @@ test("caller cancellation takes precedence over deadline even when a read return
 test("manual 在单次请求超时关闭时不设置总 deadline", async () => {
   const observedTimeouts: unknown[] = [];
   const { executor } = createExecutor({
-    source: testSource({ texts: ["x".repeat(100_000), "recent"] }),
+    source: testPlannableSource(),
     onGetExecutionProfile: (options) => observedTimeouts.push(options.timeoutMs),
     onGetCompactionSource: (options) => observedTimeouts.push(options.timeoutMs),
   });
@@ -571,7 +585,7 @@ test("executor 将 source/control 失败限定分类为 transient、control 或 
 test("commit 的永久 control 错误不触发 outcome confirmation", async () => {
   let confirmations = 0;
   const { executor } = createExecutor({
-    source: testSource({ texts: ["x".repeat(100_000), "recent"] }),
+    source: testPlannableSource(),
     commit: async () => { throw new InternalRpcHttpError({ method: "POST", endpoint: "/complete", status: 401 }); },
     confirm: async () => {
       confirmations += 1;
@@ -589,7 +603,7 @@ test("首次 commit 前 deadline 仍是 unavailable，但首次请求后退避�
   let confirmations = 0;
   const wait = recordCommitRetryWait();
   const { executor, commitSignals } = createExecutor({
-    source: testSource({ texts: ["x".repeat(100_000), "recent"] }),
+    source: testPlannableSource(),
     commitRetrySleep: wait.sleep,
     nowMs: () => now,
     manualDeadlineMs: 15_000,
@@ -618,7 +632,7 @@ test("commit 第二次请求前耗尽时仍确认第一笔写入，不确认则 
   let confirmations = 0;
   const controller = new AbortController();
   const { executor } = createExecutor({
-    source: testSource({ texts: ["x".repeat(100_000), "recent"] }),
+    source: testPlannableSource(),
     commit: async () => {
       commitCalls += 1;
       controller.abort();
@@ -642,7 +656,7 @@ test("cancel after a lost commit response confirms the persisted manual completi
   const caller = new AbortController();
   let confirmations = 0;
   const { executor } = createExecutor({
-    source: testSource({ texts: ["x".repeat(100_000), "recent"] }),
+    source: testPlannableSource(),
     commit: async () => {
       caller.abort();
       throw new InternalRpcNetworkError({ method: "POST", endpoint: "/complete" });
@@ -657,7 +671,7 @@ test("negative confirmation after response loss is not proof an in-flight write 
   let confirmations = 0;
   const wait = recordCommitRetryWait();
   const { executor, requests, commitSignals } = createExecutor({
-    source: testSource({ texts: ["x".repeat(100_000), "recent"] }),
+    source: testPlannableSource(),
     commitRetrySleep: wait.sleep,
     commit: async () => { throw new InternalRpcNetworkError({ method: "POST", endpoint: "/complete" }); },
     confirm: async () => { confirmations += 1; return { outcome: "not_committed" }; },
@@ -670,7 +684,7 @@ test("negative confirmation after response loss is not proof an in-flight write 
 
 test("manual compaction distinguishes an unsafe boundary from loss of the Run fence", async () => {
   const input = {
-    source: testSource({ texts: ["x".repeat(100_000), "recent"] }),
+    source: testPlannableSource(),
     confirm: async () => { assert.fail("a first definitive rejection needs no confirmation"); },
   };
   const unsafe = createExecutor({ ...input, commit: async () => ({ result: "unsafe_boundary", summaryMessageId: null }) });
@@ -683,7 +697,7 @@ test("manual compaction distinguishes an unsafe boundary from loss of the Run fe
 
 test("legacy ignored commit is not an ordinary CAS conflict", async () => {
   const { executor, requests } = createExecutor({
-    source: testSource({ texts: ["x".repeat(100_000), "recent"] }),
+    source: testPlannableSource(),
     commit: async () => ({ result: "ignored", summaryMessageId: null }),
   });
   assert.deepEqual(await executor.executeManual({ ...args }), { kind: "failed", reason: "commit_outcome_uncertain" });
@@ -693,7 +707,7 @@ test("legacy ignored commit is not an ordinary CAS conflict", async () => {
 for (const apiCode of ["compaction_conflict", undefined]) {
   test(`initial 409 (${apiCode ?? "no business code"}) is a control failure, not a replan or a success by ID`, async () => {
     const { executor, requests, summaries } = createExecutor({
-      source: testSource({ texts: ["x".repeat(100_000), "recent"] }),
+      source: testPlannableSource(),
       commit: async () => { throw new InternalRpcHttpError({ method: "POST", endpoint: "/complete", status: 409, apiCode }); },
       confirm: async () => assert.fail("the rejection does not identify the existing artifact as this write"),
     });
@@ -711,7 +725,7 @@ for (const [label, receipt] of [
   test(`contradictory initial receipt (${label}) requires confirmation of the requested artifact`, async () => {
     const confirmed: unknown[] = [];
     const { executor, requests } = createExecutor({
-      source: testSource({ texts: ["x".repeat(100_000), "recent"] }),
+      source: testPlannableSource(),
       commit: async () => receipt,
       confirm: async request => { confirmed.push(request); return { outcome: "not_committed" }; },
     });
@@ -725,7 +739,7 @@ for (const replayResult of ["cas", "identity", "retained_anchor_invalid", "coord
   test(`exact replay returning ${replayResult} after timeout can only converge through confirmation`, async () => {
     const confirmed: unknown[] = [];
     const { executor, requests, summaries } = createExecutor({
-      source: testSource({ texts: ["x".repeat(100_000), "recent"] }),
+      source: testPlannableSource(),
       commitRetrySleep: async () => true,
       commit: async () => {
         if (requests.length === 1) throw new InternalRpcTimeoutError({ method: "POST", endpoint: "/complete", timeoutMs: 50 });
@@ -752,7 +766,7 @@ for (const replayResult of ["cas", "identity", "retained_anchor_invalid", "coord
 }
 
 test("仅 caller signal abort 映射 cancelled；Provider 自身 AbortError 按摘要错误处理", async () => {
-  const source = testSource({ texts: ["x".repeat(100_000), "recent"] });
+  const source = testPlannableSource();
   const providerAbort = createExecutor({
     source,
     generateSummary: async () => {
@@ -777,7 +791,7 @@ test("仅 caller signal abort 映射 cancelled；Provider 自身 AbortError 按�
 
 test("Provider 因 work deadline signal 中止并抛 AbortError 时映射 deadline", async () => {
   const { executor } = createExecutor({
-    source: testSource({ texts: ["x".repeat(100_000), "recent"] }),
+    source: testPlannableSource(),
     manualDeadlineMs: 20,
     generateSummary: async (request) => await new Promise<{ text: string }>((_resolve, reject) => {
       const signal = request.abortSignal as AbortSignal;
@@ -796,7 +810,7 @@ test("Provider 因 work deadline signal 中止并抛 AbortError 时映射 deadli
 });
 
 test("manual compaction retries all summary errors using model retry count and capped exponential backoff", async () => {
-  const source = testSource({ texts: ["x".repeat(100_000), "recent"] });
+  const source = testPlannableSource();
   for (const retries of [0, 1, 5, 100]) {
     for (const status of [400, 401, 429, 500]) {
       const delays: number[] = [];
@@ -822,7 +836,7 @@ test("summary retry progress is emitted before waiting, only for scheduled retri
   const events: Array<{ retryAttempt: number; maxRetries: number; delayMs: number; abortSignal: AbortSignal }> = [];
   let calls = 0;
   const { executor } = createExecutor({
-    source: testSource({ texts: ["x".repeat(100_000), "recent"] }),
+    source: testPlannableSource(),
     profile: { ...testProfile, runtime: { ...testProfile.runtime, modelRequestMaxRetries: 2, modelRequestRetryBackoffMaxMs: 8_000 } },
     onSummaryRetry: async (event) => { events.push(event); },
     summaryRetrySleep: async (_ms, signal) => {
@@ -846,7 +860,7 @@ test("work deadline before retry wait does not publish an impossible retry notic
   let notices = 0;
   let sleeps = 0;
   const { executor, summaries } = createExecutor({
-    source: testSource({ texts: ["x".repeat(100_000), "recent"] }),
+    source: testPlannableSource(),
     profile: { ...testProfile, runtime: { ...testProfile.runtime, modelRequestMaxRetries: 5 } },
     manualDeadlineMs: 1_000,
     nowMs: () => 0,
@@ -862,7 +876,7 @@ test("work deadline before retry wait does not publish an impossible retry notic
 
 test("retry notice control write failure is not retried as a provider request", async () => {
   const { executor, summaries } = createExecutor({
-    source: testSource({ texts: ["x".repeat(100_000), "recent"] }),
+    source: testPlannableSource(),
     profile: { ...testProfile, runtime: { ...testProfile.runtime, modelRequestMaxRetries: 5 } },
     onSummaryRetry: async () => { throw new Error("notice write failed"); },
     summaryRetrySleep: async () => { throw new Error("should not sleep"); },
@@ -875,7 +889,7 @@ test("retry notice control write failure is not retried as a provider request", 
 test("summary retry recovers from errors regardless of status, but empty success is not retried", async () => {
   let calls = 0;
   const { executor, summaries } = createExecutor({
-    source: testSource({ texts: ["x".repeat(100_000), "recent"] }),
+    source: testPlannableSource(),
     profile: { ...testProfile, runtime: { ...testProfile.runtime, modelRequestMaxRetries: 1 } },
     summaryRetrySleep: async () => true,
     generateSummary: async () => {
@@ -887,7 +901,7 @@ test("summary retry recovers from errors regardless of status, but empty success
   assert.equal((await executor.executeManual({ ...args })).kind, "committed");
   assert.equal(summaries.length, 2);
   const empty = createExecutor({
-    source: testSource({ texts: ["x".repeat(100_000), "recent"] }),
+    source: testPlannableSource(),
     summary: "",
     profile: { ...testProfile, runtime: { ...testProfile.runtime, modelRequestMaxRetries: 5 } },
   });
@@ -898,7 +912,7 @@ test("summary retry recovers from errors regardless of status, but empty success
 test("a summary stream failure after partial output retries the complete input", async () => {
   let calls = 0;
   const { executor, summaries } = createExecutor({
-    source: testSource({ texts: ["x".repeat(100_000), "recent"] }),
+    source: testPlannableSource(),
     profile: { ...testProfile, runtime: { ...testProfile.runtime, modelRequestMaxRetries: 1 } },
     summaryRetrySleep: async () => true,
     generateSummary: async () => {
@@ -913,7 +927,7 @@ test("a summary stream failure after partial output retries the complete input",
 });
 
 test("summary retries stop on cancellation or shared deadline, not on provider error names", async () => {
-  const source = testSource({ texts: ["x".repeat(100_000), "recent"] });
+  const source = testPlannableSource();
   const caller = new AbortController();
   let calls = 0;
   const cancelled = createExecutor({
@@ -944,7 +958,7 @@ test("caller cancellation during summary backoff stops before a second request",
   const controller = new AbortController();
   let calls = 0;
   const { executor } = createExecutor({
-    source: testSource({ texts: ["x".repeat(100_000), "recent"] }),
+    source: testPlannableSource(),
     profile: { ...testProfile, runtime: { ...testProfile.runtime, modelRequestMaxRetries: 5 } },
     summaryRetrySleep: async (_ms, signal) => {
       controller.abort();
@@ -963,7 +977,7 @@ test("caller cancellation during summary backoff stops before a second request",
 test("manual commit response-loss retry replays the exact artifact request", async () => {
   const wait = recordCommitRetryWait();
   const { executor, requests, commitSignals } = createExecutor({
-    source: testSource({ texts: ["x".repeat(100_000), "recent"] }),
+    source: testPlannableSource(),
     commitRetrySleep: wait.sleep,
     commit: async (request) => {
       if (requests.length === 1) {
@@ -986,7 +1000,7 @@ test("manual commit response-loss retry replays the exact artifact request", asy
 test("uncertain commit is confirmed before any caller can continue with the old context", async () => {
   const wait = recordCommitRetryWait();
   const { executor, requests, commitSignals } = createExecutor({
-    source: testSource({ texts: ["x".repeat(100_000), "recent"] }),
+    source: testPlannableSource(),
     commitRetrySleep: wait.sleep,
     commit: async () => {
       const error = new Error("response lost");
@@ -1006,7 +1020,7 @@ test("late confirmation preserves a committed artifact; a negative observation s
     let now = 0;
     let confirmations = 0;
     const { executor, requests } = createExecutor({
-      source: testSource({ texts: ["x".repeat(100_000), "recent"] }),
+      source: testPlannableSource(),
       nowMs: () => now,
       manualDeadlineMs: 100,
       commit: async () => { throw new Error("commit response missing"); },
@@ -1028,7 +1042,7 @@ test("caller cancellation cannot turn a negative confirmation of an in-flight co
   const controller = new AbortController();
   let confirmations = 0;
   const { executor } = createExecutor({
-    source: testSource({ texts: ["x".repeat(100_000), "recent"] }),
+    source: testPlannableSource(),
     commit: async () => { throw new Error("commit response missing"); },
     confirm: async () => { confirmations += 1; controller.abort(); return { outcome: "not_committed" }; },
   });
@@ -1043,14 +1057,14 @@ test("a negative or unconfirmable response-loss observation both fail closed", a
     throw error;
   };
   const missingWait = recordCommitRetryWait();
-  const missing = createExecutor({ source: testSource({ texts: ["x".repeat(100_000), "recent"] }), commitRetrySleep: missingWait.sleep, commit: retryableCommit, confirm: async () => ({ outcome: "not_committed" }) });
+  const missing = createExecutor({ source: testPlannableSource(), commitRetrySleep: missingWait.sleep, commit: retryableCommit, confirm: async () => ({ outcome: "not_committed" }) });
   assert.deepEqual(await missing.executor.executeManual({ ...args }), { kind: "failed", reason: "commit_outcome_uncertain" });
   assert.equal(missing.requests.length, 2);
   missingWait.assertWait(missing.commitSignals, args.abortSignal);
 
   const unknownWait = recordCommitRetryWait();
   const unknown = createExecutor({
-    source: testSource({ texts: ["x".repeat(100_000), "recent"] }),
+    source: testPlannableSource(),
     commitRetrySleep: unknownWait.sleep,
     commit: retryableCommit,
     confirm: async () => { throw new Error("confirm unavailable"); },
@@ -1061,7 +1075,7 @@ test("a negative or unconfirmable response-loss observation both fail closed", a
 });
 
 test("configured summary model is the only model used; capacity errors do not split the complete input", async () => {
-  const source = testSource({ texts: ["x".repeat(100_000), "y".repeat(100_000), "recent"] });
+  const source = testSource({ texts: ["x".repeat(100_000), "y".repeat(100_000), "recent ".repeat(9_000)] });
   const candidate: ExecutionProfile = {
     ...testProfile,
     runtime: { ...testProfile.runtime, modelRequestMaxRetries: 1 },

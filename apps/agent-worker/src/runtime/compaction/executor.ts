@@ -224,9 +224,8 @@ export class CompactionExecutor {
         const planned = planCompaction({ source, profile });
         this.remaining(deadline, deadlineController.signal, params.abortSignal);
         if (planned.kind === "blocked") return { kind: "blocked", reason: planned.reason };
-        if (planned.kind === "no_prefix") return { kind: "skipped", reason: "no_prefix" };
-        if (planned.kind === "retained_tail_unavailable") {
-          return { kind: "skipped", reason: planned.reason === "budget" ? "oversized_tail" : "no_prefix" };
+        if (planned.kind === "no_prefix" || planned.kind === "retained_tail_unavailable") {
+          return { kind: "skipped", reason: "no_prefix" };
         }
 
         const plan = planned.plan;
