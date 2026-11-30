@@ -575,6 +575,8 @@ agent_archived_text_fts.rowid
   -> agent_message / lineage
 ```
 
+在 SQLite 中用 `CROSS JOIN ... ON` 固定关联顺序，先取全文索引命中，再按 ID 查对应消息，避免每条命中都重复扫描工作区消息。
+
 示意 SQL：
 
 ```sql
@@ -588,13 +590,13 @@ SELECT
   p.position,
   p.text AS text
 FROM agent_archived_text_fts AS fts
-JOIN agent_text_part_fts_map AS map
+CROSS JOIN agent_text_part_fts_map AS map
   ON map.fts_rowid = fts.rowid
-JOIN agent_message_part AS p
+CROSS JOIN agent_message_part AS p
   ON p.id = map.part_id
-JOIN agent_message AS m
+CROSS JOIN agent_message AS m
   ON m.id = p.message_id
-JOIN lineage AS l
+CROSS JOIN lineage AS l
   ON l.id = m.id
 WHERE agent_archived_text_fts MATCH :query
   AND m.workspace_id = :workspace_id

@@ -172,6 +172,7 @@ export function archiveSearch(db: Db, input: { workspaceId: string; sessionId: s
   const keyset = keysetWhere(cursor);
   const limit = Math.min(Math.max(Math.floor(input.limit ?? 50), 1), 200);
   const fetchLimit = limit + 1;
+  // SQLite 的 CROSS JOIN 固定查找顺序，避免每条 FTS 命中都按工作区重复扫描消息。
   const rows = db.prepare(`
     with recursive lineage(id, previous_message_id) as (
       select id, previous_message_id from agent_message where id = @archiveHeadMessageId and workspace_id = @workspaceId
@@ -180,10 +181,10 @@ export function archiveSearch(db: Db, input: { workspaceId: string; sessionId: s
     )
     select map.part_id as partId, message.id as messageId, message.depth as messageDepth, part.position as partPosition, part.text as text
     from agent_archived_text_fts
-    join agent_text_part_fts_map map on map.fts_rowid = agent_archived_text_fts.rowid
-    join agent_message_part part on part.id = map.part_id
-    join agent_message message on message.id = part.message_id
-    join lineage on lineage.id = message.id
+    cross join agent_text_part_fts_map map on map.fts_rowid = agent_archived_text_fts.rowid
+    cross join agent_message_part part on part.id = map.part_id
+    cross join agent_message message on message.id = part.message_id
+    cross join lineage on lineage.id = message.id
     where agent_archived_text_fts match @query and message.workspace_id = @workspaceId
       and message.status = 'completed' and message.type in ('user','assistant','system','compaction') and part.type = 'text'
     ${keyset.sql}

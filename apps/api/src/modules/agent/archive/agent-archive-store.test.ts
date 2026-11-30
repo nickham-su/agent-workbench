@@ -82,6 +82,28 @@ test("archive 分页仅在确有后续项时返回 cursor", () => {
   db.close();
 });
 
+test("archive search 按消息 ID 查找全文索引的命中项，不反复扫描工作区", (t) => {
+  const db = fixture();
+  t.after(() => db.close());
+  append(db, { id: "one", previous: null, revision: 0, text: "searchable archive" });
+  commitCompactionMessageForTest(db, { id: "compact", workspaceId: "ws", sessionId: "session", expectedHeadMessageId: "one", expectedRevision: 1, textPartId: "compact-part", text: "summary", createdAt: 20 });
+
+  const prepare = db.prepare.bind(db);
+  let searchSql: string | undefined;
+  t.mock.method(db, "prepare", (sql: string) => {
+    if (/\bmatch\b/i.test(sql)) searchSql = sql;
+    return prepare(sql);
+  });
+  const page = archiveSearch(db, { workspaceId: "ws", sessionId: "session", query: "searchable" });
+  assert.deepEqual(page.items.map((item) => item.messageId), ["one"]);
+  assert.ok(searchSql);
+
+  const plan = prepare(`explain query plan ${searchSql}`).all({
+    workspaceId: "ws", archiveHeadMessageId: "one", query: '"searchable"', limit: 51,
+  }) as { detail: string }[];
+  assert.match(plan.map((row) => row.detail).join("\n"), /^SEARCH message\b[^\n]*\(id=\?\)/m);
+});
+
 test("archive search 支持短查询，通过分词索引返回原文且不生成摘要", (t) => {
   const db = fixture();
   t.after(() => db.close());
