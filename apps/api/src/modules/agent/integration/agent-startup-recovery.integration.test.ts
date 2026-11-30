@@ -1,10 +1,12 @@
 import { listenAgentTestApp } from "../testkit/agent-testkit.js";
 import { createAgentService } from "../agent.composition.js";
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, LightMyRequestResponse } from "fastify";
+import type { AgentAcceptUserMessageResponse, AgentMessageQueueSnapshot } from "@agent-workbench/shared";
 import { createApp } from "../../../app/createApp.js";
 import { openDb } from "../../../infra/db/db.js";
 import { ensureDir, rmrf } from "../../../infra/fs/fs.js";
@@ -28,8 +30,13 @@ import {
   getMessageRunState,
   getMessageSession,
   getToolExecution,
-  startMessageRun
+  startMessageRun,
+  updateToolExecution
 } from "../agent-message.store.js";
+import { AgentRuntimeControlService } from "../runtime-control/runtime-control.service.js";
+import { AgentRuntimeControlStore } from "../runtime-control/runtime-control.store.js";
+import { ModelContextResolver } from "../read-side/model-context-resolver.js";
+import { RuntimeTranscriptProjector } from "../read-side/runtime-transcript-projector.js";
 import { SqliteRunLifecyclePersistence } from "../lifecycle/sqlite-run-lifecycle-persistence.js";
 import type { AgentRuntimePort } from "../agent.runtime-port.js";
 import { newSortableId } from "../../../utils/ids.js";
@@ -67,14 +74,14 @@ function createRunningMessageRun(
   startMessageRun(fixture.db, { workspaceId, sessionId, runId, updatedAt: createdAt });
 }
 
-test("agent startup pre-listen 保持 in-flight run，fenced recovery 在 onListen 执行", async () => {
+test("API 重开旧数据库后收尾旧 Stop 和工具调用，原会话可显式发送", async () => {
   const repoRoot = path.resolve(process.cwd(), "../..");
   const testsRoot = path.join(repoRoot, ".tmp-tests");
   await ensureDir(testsRoot);
   const dataDir = await fs.mkdtemp(path.join(testsRoot, "agent-startup-recovery-it-"));
   const internalToken = "test-internal-token";
 
-  const db = await openDb(dataDir);
+  let db = await openDb(dataDir);
   let app: FastifyInstance | null = null;
   try {
     const workspaceId = newSortableId("ws");
@@ -117,16 +124,26 @@ test("agent startup pre-listen 保持 in-flight run，fenced recovery 在 onList
   });
   const callPartId = newSortableId("part");
   const toolExecutionId = newSortableId("exec");
+  const runningPartId = newSortableId("part");
+  const runningExecutionId = newSortableId("exec");
+  const completedPartId = newSortableId("part");
+  const completedExecutionId = newSortableId("exec");
   assert.equal(flushStreamingParts(db, {
     workspaceId, sessionId, runId, messageId: assistantMessageId,
-    parts: [{ id: callPartId, position: 0, type: "tool_call", toolName: "bash", input: { command: "echo hi" }, providerToolCallId: "call_1" }],
+    parts: [
+      { id: callPartId, position: 0, type: "tool_call", toolName: "bash", input: { command: "echo hi" }, providerToolCallId: "call_1" },
+      { id: runningPartId, position: 1, type: "tool_call", toolName: "bash", input: { command: "echo interrupted" }, providerToolCallId: "call_2" },
+      { id: completedPartId, position: 2, type: "tool_call", toolName: "bash", input: { command: "echo finished" }, providerToolCallId: "call_3" },
+    ],
     updatedAt: ts + 2
   }), "updated");
   // complete creates the queued execution while the assistant remains nonterminal only when executions are absent;
   // retain a separate streaming assistant and create queued execution from a completed tool-call assistant.
   assert.equal(completeAssistantWithExecutions(db, {
     workspaceId, sessionId, runId, messageId: assistantMessageId,
-    executions: [{ id: toolExecutionId, callPartId, originSessionId: sessionId, originRunId: runId, status: "queued" }], updatedAt: ts + 3
+    executions: [[toolExecutionId, callPartId], [runningExecutionId, runningPartId], [completedExecutionId, completedPartId]]
+      .map(([id, part]) => ({ id: id!, callPartId: part!, originSessionId: sessionId, originRunId: runId, status: "queued" as const })),
+    updatedAt: ts + 3
   }), "updated");
   // 脏数据：in-flight 但 active_run_id 为空。
   const dirtySessionId = newSortableId("sess");
@@ -135,6 +152,36 @@ test("agent startup pre-listen 保持 in-flight run，fenced recovery 在 onList
   db.prepare("update session_run_state set status='running', active_run_id=null, updated_at=? where workspace_id=? and session_id=?").run(ts, workspaceId, dirtySessionId);
 
   // in-flight 数据必须在 createApp 之前写入，以验证 pre-listen 阶段不会错误终态化。
+  const scope = { workspaceId, sessionId, runId };
+  assert.equal(updateToolExecution(db, { ...scope, executionId: runningExecutionId, status: "running", startedAt: ts + 4,
+    updatedAt: ts + 4, resultPreview: "saved partial output" }), "updated");
+  assert.equal(updateToolExecution(db, { ...scope, executionId: completedExecutionId, status: "running", startedAt: ts + 4, updatedAt: ts + 4 }), "updated");
+  assert.equal(updateToolExecution(db, { ...scope, executionId: completedExecutionId, status: "completed",
+    completedAt: ts + 5, updatedAt: ts + 5, resultPreview: "saved completed output", structuredResult: { preserved: true } }), "updated");
+
+  const oldRuntimeInstanceId = randomUUID();
+  const oldStore = new AgentRuntimeControlStore(db);
+  oldStore.createInstance({ runtimeInstanceId: oldRuntimeInstanceId, ownerApiInstanceId: randomUUID(), runtimeKind: "worker" });
+  oldStore.readyInstance(oldRuntimeInstanceId, { pid: 42, spawnObservedAt: ts, spawnNonce: randomUUID() });
+  oldStore.bindAdmission(scope, oldRuntimeInstanceId);
+
+  const stoppedScope = { workspaceId, sessionId: newSortableId("sess"), runId: newSortableId("run") };
+  createMessageSession(db, { id: stoppedScope.sessionId, workspaceId, title: "existing unknown Stop", kind: "primary", createdAt: ts });
+  createMessageRunRecord(db, { ...stoppedScope, triggerMessageId: null, agentId: "default", providerId: "ppchat",
+    modelId: "gpt-5.2", status: "running", createdAt: ts });
+  startMessageRun(db, { ...stoppedScope, updatedAt: ts });
+  oldStore.bindAdmission(stoppedScope, oldRuntimeInstanceId);
+  const oldRuntime = new AgentRuntimeControlService(oldStore, { enqueueRun() { assert.fail("unexpected old enqueue"); }, cancelSession() {},
+    async stopRunsAndWait() { throw new Error("old Worker unreachable"); } });
+  const { record: oldStop } = oldRuntime.stopSession({ workspaceId, rootSessionId: stoppedScope.sessionId, operationId: randomUUID() });
+  oldStore.markGroupUnknown(oldStop, oldRuntimeInstanceId, "transport_unavailable");
+
+  // Reopen a persisted database from before the additive restart-retirement table.
+  db.exec("drop table agent_runtime_restart_retirement");
+  db.close();
+  db = await openDb(dataDir);
+  assert.equal(db.prepare("select count(*) from agent_runtime_restart_retirement").pluck().get(), 0);
+  assert.equal(db.prepare("select state from agent_session_stop_barrier where operation_id=?").pluck().get(oldStop.operationId), "unknown");
   app = await createApp({
     db,
     repoRoot,
@@ -155,7 +202,8 @@ test("agent startup pre-listen 保持 in-flight run，fenced recovery 在 onList
     agentWorkerHost: "127.0.0.1",
     agentWorkerPort: 0,
     agentWorkerSocketPath: path.join(dataDir, "agent-worker.sock"),
-    agentWorkerConcurrency: 1,
+    // Leave explicit new Runs queued locally so their model history can be read deterministically.
+    agentWorkerConcurrency: 0,
     agentInternalToken: internalToken,
     agentWorkerResponseValidation: "strict",
     agentApiOrigin: "http://127.0.0.1:0",
@@ -198,7 +246,56 @@ test("agent startup pre-listen 保持 in-flight run，fenced recovery 在 onList
   assert.equal(getRunRecord(db,runId)?.status,"failed");
   assert.equal(getRunRecord(db,runId)?.terminalResultCode,"run_startup_recovery_failed");
   assert.equal((db.prepare("select status from agent_tool_execution where id=?").get(toolExecutionId) as {status:string}).status,"cancelled");
-  // Startup failure terminates the old Run, without a durable queue pause.
+  assert.equal(getToolExecution(db, runningExecutionId)?.status, "unknown");
+  assert.equal(getToolExecution(db, runningExecutionId)?.resultPreview, "saved partial output");
+  assert.equal(getToolExecution(db, completedExecutionId)?.status, "completed");
+  assert.deepEqual(getToolExecution(db, completedExecutionId)?.structuredResult, { preserved: true });
+  const assistant = getMessage(db, assistantMessageId);
+  assert.equal(assistant?.type, "assistant");
+  assert.deepEqual(assistant.parts.map((part) => part.type === "tool_call" && part.input),
+    [{ command: "echo hi" }, { command: "echo interrupted" }, { command: "echo finished" }]);
+  assert.equal(db.prepare("select state from agent_session_stop_barrier where operation_id=?").pluck().get(oldStop.operationId), "unknown");
+  assert.equal(db.prepare("select exit_proof_kind from agent_runtime_instance where runtime_instance_id=?").pluck().get(oldRuntimeInstanceId), null);
+  assert.equal(db.prepare("select count(*) from agent_runtime_restart_retirement where runtime_instance_id=?").pluck().get(oldRuntimeInstanceId), 1);
+  assert.equal(updateToolExecution(db, { ...scope, executionId: runningExecutionId, status: "completed", updatedAt: Date.now() }), "ignored");
+  const countRuns = (id: string) => db.prepare("select count(*) from agent_run where session_id=?").pluck().get(id);
+  for (const id of [sessionId, stoppedScope.sessionId]) {
+    assert.equal(countRuns(id), 1, "startup did not rerun old input");
+    const queue: LightMyRequestResponse = await app.inject({ method: "GET", url: `/api/agent/sessions/${id}/message-queue?workspaceId=${workspaceId}` });
+    assert.equal(queue.statusCode, 200, queue.body);
+    const snapshot = queue.json<AgentMessageQueueSnapshot>();
+    assert.equal(snapshot.stop.state, "quiescent");
+    const request = { method: "POST" as const, url: `/api/agent/sessions/${id}/receipts`, payload: {
+      workspaceId, clientRequestId: "inspect-after-restart", text: "Inspect existing work only", stopGeneration: snapshot.stopGeneration
+    } };
+    const reply: LightMyRequestResponse = await app.inject(request);
+    assert.equal(reply.statusCode, 202, reply.body);
+    const { receipt } = reply.json<AgentAcceptUserMessageResponse>();
+    assert.equal(receipt.status, "injected");
+    assert.notEqual(receipt.runId, id === sessionId ? runId : stoppedScope.runId);
+    assert.equal((await app.inject(request)).json().receipt.runId, receipt.runId);
+    assert.equal(countRuns(id), 2, "only the explicit new send created a Run");
+    if (id === sessionId) {
+      const context = new ModelContextResolver(db).resolve({ workspaceId, sessionId, runId: receipt.runId! });
+      const transcript = new RuntimeTranscriptProjector().project({ workspaceId, runId: receipt.runId,
+        messages: context.messages, executions: context.executions, triggerMessageId: receipt.messageId });
+      const toolCalls = transcript.flatMap(message => message.role === "assistant" && Array.isArray(message.content)
+        ? message.content.filter(part => part.type === "tool-call") : []);
+      assert.deepEqual(toolCalls.map(({ toolCallId, toolName, input }) => [toolCallId, toolName, input]), [
+        ["call_1", "bash", { command: "echo hi" }],
+        ["call_2", "bash", { command: "echo interrupted" }],
+        ["call_3", "bash", { command: "echo finished" }],
+      ]);
+      const results = transcript.flatMap(message => message.role === "tool" ? message.content : []);
+      const partial = results.find(part => part.toolCallId === "call_2");
+      assert.equal(partial?.toolName, "bash");
+      assert.ok(partial && !Array.isArray(partial.output) && partial.output.type === "error-text");
+      assert.match(partial.output.value, /saved partial output/);
+      assert.deepEqual(results.find(part => part.toolCallId === "call_3")?.output, { type: "text", value: "saved completed output" });
+    }
+  }
+  assert.equal(getToolExecution(db, runningExecutionId)?.status, "unknown");
+  // The unrelated pre-listen admission failure also leaves that Session usable.
   const restarted=await app.inject({method:"POST",url:`/api/agent/sessions/${fresh.id}/messages`,payload:{...message,clientRequestId:"after-listen"}});
   assert.equal(restarted.statusCode,201,restarted.body);
   assert.equal((db.prepare("select count(*) as n from agent_run where session_id=?").get(fresh.id) as {n:number}).n,2);
@@ -206,9 +303,18 @@ test("agent startup pre-listen 保持 in-flight run，fenced recovery 在 onList
   const accepted=await app.inject({method:"POST",url:`/api/agent/sessions/${clean.id}/messages`,payload:{...message,clientRequestId:"after-listen-clean"}});
   assert.equal(accepted.statusCode,201,accepted.body);
 
+  await app.close();
+  app = null;
+  db.close();
+  db = await openDb(dataDir);
+  assert.equal(db.prepare("select count(*) from agent_runtime_restart_retirement where runtime_instance_id=?").pluck().get(oldRuntimeInstanceId), 1);
+  assert.equal(getToolExecution(db, runningExecutionId)?.status, "unknown");
+  assert.equal(countRuns(sessionId), 2);
+  assert.deepEqual(db.pragma("foreign_key_check"), []);
+
   } finally {
     await app?.close();
-    db.close();
+    if (db.open) db.close();
     await rmrf(dataDir);
   }
 });

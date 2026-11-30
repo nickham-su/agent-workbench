@@ -1,7 +1,9 @@
 import { AgentClearMessageQueueResponseSchema, type AgentClearMessageQueueRequest, type AgentClearMessageQueueResponse } from "@agent-workbench/shared";
 import { Value } from "@sinclair/typebox/value";
+import type { AxiosResponse } from "axios";
 import type { TSchema } from "@sinclair/typebox";
 import {
+  AGENT_QUEUE_RUNTIME_GENERATION_HEADER, AgentQueueIdSchema,
   AgentAcceptUserMessageResponseSchema, AgentMessageQueueSnapshotSchema, AgentReceiptResponseSchema,
   AgentReceiptDetailResponseSchema, AgentStopMessageQueueResponseSchema,
   type AgentAcceptUserMessageRequest, type AgentAcceptUserMessageResponse, type AgentMessageQueueSnapshot,
@@ -10,10 +12,12 @@ import {
 } from "@agent-workbench/shared";
 import { apiClient, ApiError, toApiError } from "./api";
 
+export type AgentMessageQueuePollSnapshot = AgentMessageQueueSnapshot & { runtimeGeneration?: string };
+
 const sessionPath = (sessionId: string) => `/agent/sessions/${encodeURIComponent(sessionId)}`;
 async function queueRequest<T>(method: "GET" | "POST", url: string, schema: TSchema, options: {
   data?: unknown; params?: Record<string, string>; signal?: AbortSignal;
-} = {}): Promise<T> {
+} = {}, map?: (data: T, headers: AxiosResponse["headers"]) => T): Promise<T> {
   try {
     const response = await apiClient.request({ method, url, timeout: 15_000, ...options });
     if (!Value.Check(schema, response.data)) {
@@ -21,14 +25,19 @@ async function queueRequest<T>(method: "GET" | "POST", url: string, schema: TSch
       // rejection or allocate a new request identity based on this response.
       throw new ApiError({ message: "Invalid message queue response", code: "AGENT_QUEUE_RESPONSE_UNKNOWN" });
     }
-    return response.data as T;
+    const data = response.data as T;
+    return map ? map(data, response.headers) : data;
   } catch (error) { throw toApiError(error); }
 }
 export function acceptAgentUserMessage(sessionId: string, body: AgentAcceptUserMessageRequest | FormData) {
   return queueRequest<AgentAcceptUserMessageResponse>("POST", `${sessionPath(sessionId)}/receipts`, AgentAcceptUserMessageResponseSchema, { data: body });
 }
 export function getAgentMessageQueue(sessionId: string, workspaceId: string, signal?: AbortSignal) {
-  return queueRequest<AgentMessageQueueSnapshot>("GET", `${sessionPath(sessionId)}/message-queue`, AgentMessageQueueSnapshotSchema, { params: { workspaceId }, signal });
+  return queueRequest<AgentMessageQueuePollSnapshot>("GET", `${sessionPath(sessionId)}/message-queue`, AgentMessageQueueSnapshotSchema,
+    { params: { workspaceId }, signal }, (snapshot, headers) => {
+      const generation = headers[AGENT_QUEUE_RUNTIME_GENERATION_HEADER];
+      return Value.Check(AgentQueueIdSchema, generation) ? { ...snapshot, runtimeGeneration: generation } : snapshot;
+    });
 }
 export function getAgentReceiptByRequest(sessionId: string, workspaceId: string, clientRequestId: string) {
   return queueRequest<AgentReceiptResponse>("GET", `${sessionPath(sessionId)}/receipts/by-request`, AgentReceiptResponseSchema, { params: { workspaceId, clientRequestId } });

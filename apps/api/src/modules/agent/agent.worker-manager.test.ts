@@ -6,7 +6,10 @@ import type { Socket } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { AgentWorkerProcessManager, buildAgentWorkerSpawnEnv, completeAgentWorkerReady } from "./agent.worker-manager.js";
+import { AgentWorkerEndpoints } from "@agent-workbench/shared/internal-contracts/endpoints";
+import { AGENT_STOP_PROTOCOL_VERSION } from "@agent-workbench/shared/internal-contracts/agent-worker";
+import { AgentWorkerClient } from "./agent.worker-client.js";
+import { AgentWorkerProcessManager, buildAgentWorkerSpawnEnv, completeAgentWorkerReady, workerInstanceSocketPath } from "./agent.worker-manager.js";
 import { AgentStartupCoordinator } from "./startup/agent-startup-coordinator.js";
 import { analyticsModelOutboxRoot } from "../../infra/fs/paths.js";
 import { closeAnalyticsDb, openAnalyticsDb } from "../analytics/analytics-db.js";
@@ -454,6 +457,192 @@ test("Analytics lifecycle failure logs expose only stable safe codes", async (t)
   assert.equal(encoded.includes("stack "), false);
 });
 
+for (const stopping of [false, true]) test(`restart timer waits out an exited Worker's ready hook (shutdown=${stopping})`, async t => {
+  const projectTemp = path.resolve(import.meta.dirname, "../../../../../.tmp-tests");
+  await fs.mkdir(projectTemp, { recursive: true });
+  const dataDir = await fs.mkdtemp(path.join(projectTemp, "worker-ready-"));
+  const manager = lifecycleManager(dataDir, "http://127.0.0.1:1") as any;
+  let release!: () => void, firstReady!: () => void, secondReady!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const entered = new Promise<void>(resolve => { firstReady = resolve; });
+  const successor = new Promise<void>(resolve => { secondReady = resolve; });
+  const children: ReturnType<typeof createFakeWorkerChild>[] = [];
+  t.after(async () => { release(); await manager.stop(); await fs.rm(dataDir, { recursive: true, force: true }); });
+  manager.params.spawnWorker = () => { const child = createFakeWorkerChild(); children.push(child); return child; };
+  manager.params.onReady = async (generation: number) => {
+    if (generation === 1) { firstReady(); await gate; }
+    else {
+      assert.equal(manager.restartAttempt, 1, "exited Worker did not reset backoff");
+      secondReady();
+    }
+  };
+  manager.recoverExitedWorkerOutboxes = async () => {};
+  manager.replayWorkerLifecycleIntents = async () => {};
+  manager.persistAndDispatchWorkerLifecycle = async () => {};
+  manager.readWorkerSnapshot = async () => null;
+  const first = manager.start();
+  await entered;
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  children[0]!.emit("exit", 1, null);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(manager.restartTimer);
+  assert.equal(manager.restartAttempt, 1);
+  t.mock.timers.tick(1000);
+  assert.equal(children.length, 1, "backoff expired but the old ready hook is still unwinding");
+  const shutdown = stopping ? manager.stop() : undefined;
+  release();
+  await first;
+  if (shutdown) {
+    await shutdown;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(children.length, 1, "shutdown prevents the waiting restart from spawning");
+    assert.equal(manager.restartAttempt, 1);
+    return;
+  }
+  await successor;
+  await manager.start();
+  assert.equal(children.length, 2);
+  assert.equal(manager.readyGeneration, 2);
+  assert.equal(manager.restartAttempt, 0);
+});
+
+for (const endpoint of ["configured directory", "88-byte directory", "private fallback"] as const) test(`managed Unix sockets isolate health, identity, and analytics (${endpoint})`, async t => {
+  const projectTemp = path.resolve(import.meta.dirname, "../../../../../.tmp-tests");
+  await fs.mkdir(projectTemp, { recursive: true });
+  const dataDir = await fs.mkdtemp(path.join(projectTemp, "us-"));
+  const limit = process.platform === "linux" ? 107 : 103;
+  const directoryLength = endpoint === "88-byte directory" ? 88 : limit - 2;
+  const directory = endpoint === "configured directory" ? dataDir
+    : path.join(dataDir, "d".repeat(directoryLength - Buffer.byteLength(dataDir) - 1));
+  await fs.mkdir(directory, { recursive: true });
+  const configured = path.join(directory, "w");
+  assert.ok(Buffer.byteLength(configured) <= limit, "original configured path fits");
+  if (endpoint !== "configured directory") assert.equal(Buffer.byteLength(directory), directoryLength);
+  if (endpoint === "private fallback") {
+    const relativeTmp = path.relative(projectTemp, path.resolve(os.tmpdir()));
+    assert.ok(!relativeTmp.startsWith("..") && !path.isAbsolute(relativeTmp), "test TMPDIR must stay inside the project test directory");
+  }
+  const manager = lifecycleManager(dataDir, "http://127.0.0.1:1") as any;
+  const observed: Array<{ socketPath: string; id: string; child: ReturnType<typeof createFakeWorkerChild>;
+    server: ReturnType<typeof createServer>; requests: string[] }> = [];
+  const close = (server: ReturnType<typeof createServer>) => new Promise<void>((resolve, reject) => {
+    server.close(error => error ? reject(error) : resolve());
+  });
+  t.after(async () => {
+    await manager.stop();
+    await Promise.all(observed.filter(entry => entry.server.listening).map(entry => close(entry.server)));
+    // Only the test owns and removes its fixtures. The Manager leaves them alone.
+    if (endpoint === "private fallback") {
+      for (const entry of observed) {
+        await fs.rmdir(path.dirname(entry.socketPath)).catch(error => { if (error.code !== "ENOENT") throw error; });
+      }
+    }
+    await fs.rm(dataDir, { recursive: true, force: true });
+  });
+  manager.params.socketPath = configured;
+  manager.params.waitForWorkerReady = undefined; // exercise the real health socket probe
+  manager.recoverExitedWorkerOutboxes = async () => {};
+  manager.replayWorkerLifecycleIntents = async () => {};
+  manager.persistAndDispatchWorkerLifecycle = async () => {};
+  const client = new AgentWorkerClient({ workerOrigin: "http://127.0.0.1:1", workerSocketPath: configured,
+    resolveWorkerSocketPath: id => manager.resolveWorkerSocketPath(id), internalToken: "fixture-only", logger: manager.params.logger });
+  manager.params.spawnWorker = (_command: string, _args: string[], options: { env: Record<string, string> }) => {
+    const socketPath = options.env.AWB_AGENT_WORKER_SOCKET!, id = options.env.AWB_AGENT_RUNTIME_INSTANCE_ID!;
+    const requests: string[] = [];
+    const child = createFakeWorkerChild();
+    const server = createServer((req, res) => {
+      const url = req.url!; requests.push(url);
+      res.setHeader("content-type", "application/json");
+      if (url === AgentWorkerEndpoints.runtimeIdentity.path) res.end(JSON.stringify({ runtimeInstanceId: id, stopProtocolVersion: AGENT_STOP_PROTOCOL_VERSION }));
+      else if (url === AgentWorkerEndpoints.enqueueRun.path) res.end(JSON.stringify({ ok: true }));
+      else if (url === "/_internal/analytics-snapshot") res.end(JSON.stringify({ snapshotAt: 1, activeCount: 0, queueLength: 0, concurrency: 1, analyticsProducerGeneration: "fixture" }));
+      else res.end("{}");
+    });
+    server.listen(socketPath);
+    observed.push({ socketPath, id, child, server, requests });
+    return child;
+  };
+  manager.params.onRuntimeReady = async (id: string) => assert.equal((await client.getRuntimeIdentity(id)).runtimeInstanceId, id);
+  await manager.start();
+  const old = observed[0]!;
+  assert.notEqual(old.socketPath, configured);
+  assert.equal(workerInstanceSocketPath("", old.id), "");
+  if (endpoint === "private fallback") {
+    assert.equal(workerInstanceSocketPath(configured, old.id), null);
+    assert.equal(path.dirname(path.dirname(old.socketPath)), path.resolve(os.tmpdir()));
+    assert.equal((await fs.stat(path.dirname(old.socketPath))).mode & 0o777, 0o700);
+  } else {
+    assert.equal(old.socketPath, workerInstanceSocketPath(configured, old.id));
+    assert.equal(path.dirname(old.socketPath), directory);
+  }
+  assert.ok(Buffer.byteLength(old.socketPath) <= limit);
+  await manager.emitWorkerSnapshot(old.child, 1);
+  old.child.emit("exit", 1, null);
+  assert.equal(manager.resolveWorkerSocketPath(old.id), null);
+  await manager.start();
+  const fresh = observed[1]!;
+  assert.notEqual(fresh.socketPath, old.socketPath);
+  await manager.emitWorkerSnapshot(fresh.child, 2);
+  for (const entry of observed) {
+    assert.ok(entry.requests.includes(AgentWorkerEndpoints.health.path));
+    assert.ok(entry.requests.includes(AgentWorkerEndpoints.runtimeIdentity.path));
+    assert.ok(entry.requests.includes("/_internal/analytics-snapshot"));
+  }
+  const run = { workspaceId: "w", sessionId: "s", runId: "r", workspacePath: dataDir, workspaceRepoDirNames: [] };
+  await client.enqueueRun({ ...run, runtimeInstanceId: fresh.id });
+  assert.ok(fresh.requests.includes(AgentWorkerEndpoints.enqueueRun.path));
+  const newRequestsBefore = fresh.requests.length;
+  await assert.rejects(client.getRuntimeIdentity(old.id), /ENDPOINT_UNAVAILABLE/);
+  await assert.rejects(client.enqueueRun({ ...run, runtimeInstanceId: old.id }), { code: "AGENT_WORKER_ENQUEUE_UNKNOWN" });
+  await assert.rejects(client.stopRunsAndWait({ runtimeInstanceId: old.id, workspaceId: "w", rootSessionId: "s", operationId: "old",
+    targets: [{ sessionId: "s", runId: "r" }], targetsHash: "a".repeat(64), timeoutMs: 100 }), /ENDPOINT_UNAVAILABLE/);
+  assert.equal(fresh.requests.length, newRequestsBefore, "old RPCs were not sent to the replacement socket");
+  if (endpoint === "private fallback") {
+    const oldDirectory = path.dirname(old.socketPath);
+    const freshDirectory = path.dirname(fresh.socketPath);
+    assert.notEqual(freshDirectory, oldDirectory);
+    assert.notEqual(path.basename(fresh.socketPath), path.basename(old.socketPath));
+    assert.equal(await manager.drainLifecycleTasks(), true);
+    assert.equal((await fs.stat(old.socketPath)).isSocket(), true, "abnormal exit does not reclaim the old socket or directory");
+
+    // Model a path replacement with both real servers still listening. Node's
+    // delayed close of A resolves A's old parent path into B's directory.
+    const moved = path.join(dataDir, "orphaned-socket-directory");
+    await fs.rename(oldDirectory, moved);
+    await fs.symlink(freshDirectory, oldDirectory, "dir");
+    try {
+      const aliased = path.join(oldDirectory, path.basename(fresh.socketPath));
+      assert.equal((await fs.stat(aliased)).ino, (await fs.stat(fresh.socketPath)).ino);
+      await close(old.server);
+    } finally {
+      await fs.unlink(oldDirectory);
+    }
+  } else {
+    await close(old.server); // Node itself unlinks old.socketPath on close.
+  }
+  assert.equal((await client.getRuntimeIdentity(fresh.id)).runtimeInstanceId, fresh.id);
+  assert.equal((await fs.stat(fresh.socketPath)).isSocket(), true);
+  if (endpoint === "private fallback") {
+    await close(fresh.server);
+    await manager.stop();
+    await assert.rejects(fs.stat(fresh.socketPath), { code: "ENOENT" });
+    assert.equal((await fs.stat(path.dirname(fresh.socketPath))).isDirectory(), true, "normal close removes only the listener's socket");
+  }
+});
+
+test("socket filename fills the remaining UTF-8 byte budget; below 72 bits use a private endpoint", () => {
+  const limit = process.platform === "linux" ? 107 : 103;
+  const directory = `/${"长".repeat(24)}${"d".repeat(limit - 14 - 72)}`;
+  const configured = path.join(directory, "w");
+  const first = workerInstanceSocketPath(configured, "instance-a");
+  const second = workerInstanceSocketPath(configured, "instance-b");
+  assert.ok(first && second);
+  assert.equal(Buffer.byteLength(first), limit);
+  assert.equal(Buffer.byteLength(path.basename(first)), 12);
+  assert.notEqual(first, second);
+  assert.equal(workerInstanceSocketPath(path.join(`${directory}x`, "w"), "instance-a"), null);
+});
+
 test("child epochs discard a delayed A snapshot and classify snapshotless B exit as unknown", async (t) => {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "awb-worker-epoch-"));
   t.after(() => fs.rm(dataDir, { recursive: true, force: true }));
@@ -462,6 +651,7 @@ test("child epochs discard a delayed A snapshot and classify snapshotless B exit
   const b = createFakeWorkerChild() as any;
   let resolveSnapshot!: (value: unknown) => void;
   manager.readWorkerSnapshot = () => new Promise((resolve) => { resolveSnapshot = resolve; });
+  manager.childLifetimes.set(a, { socketPath: "" });
   manager.child = a; manager.childEpoch = 1; manager.lastLiveSnapshot = null;
   const pendingA = manager.emitWorkerSnapshot(a, 1);
   // This is the spawn boundary: B begins with no inherited snapshot.

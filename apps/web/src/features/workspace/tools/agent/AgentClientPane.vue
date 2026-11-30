@@ -776,7 +776,7 @@ const showRunLoading = computed(() =>
     !terminalRunIds.value.has(runState.value.activeRunId ?? "")) ||
   (awaitingRunStateRunId.value !== null && !terminalRunIds.value.has(awaitingRunStateRunId.value)),
 );
-const cancelling = ref(false);
+const cancelling = queue.stopInFlight;
 const pendingImages = ref<PendingAgentImage[]>([]);
 const processingPastedImages = ref(0);
 const pendingAttempt = ref<PendingAgentSendAttempt | null>(null);
@@ -1365,16 +1365,17 @@ function onRevert(targetMessage: AgentMessage) {
 }
 async function onCancel() {
   if (queueBusy.value || sending.value || cancelling.value) return;
+  if (!queueSnapshot.value?.runtimeGeneration) {
+    message.warning(t("agent.client.queueStopStateLoading"));
+    void queue.refresh();
+    return;
+  }
   clearQueueStartup();
   const scope = requestScope;
-  cancelling.value = true;
   try {
-    await queue.stop();
-    if (isCurrentAgentRequestScope(requestScope, scope)) await refreshTimeline(false);
+    if (await queue.stop() && isCurrentAgentRequestScope(requestScope, scope)) await refreshTimeline(false);
   } catch (error) {
     if (isCurrentAgentRequestScope(requestScope, scope)) showQueueError(error);
-  } finally {
-    if (isCurrentAgentRequestScope(requestScope, scope)) cancelling.value = false;
   }
 }
 
@@ -1792,10 +1793,12 @@ function restoreQueueSubmission() {
 // as persistent queue chrome. Closing it does not discard the original request.
 let queueRecoveryModal: ReturnType<typeof Modal.info> | null = null;
 let queueRecoveryToken = 0;
+let queueStopRecoveryAttempt: typeof queue.stopAttempt.value;
 function closeQueueRecovery() {
   queueRecoveryToken += 1;
   queueRecoveryModal?.destroy();
   queueRecoveryModal = null;
+  queueStopRecoveryAttempt = undefined;
 }
 function showQueueRecovery(includeRejected = false): boolean {
   const handoff = queueSubmissionHandoff.value;
@@ -1833,8 +1836,9 @@ function showQueueRecovery(includeRejected = false): boolean {
       button("agent.client.queueRestoreDraft", () => { if (sameSubmission()) restoreQueueSubmission(); }),
     ]);
   } else {
+    const attempt = queueStopRecoveryAttempt = queue.stopAttempt.value;
     content = h("div", [h("p", t("agent.client.queueStopUnknown")), button("agent.client.queueRetryStop", async () => {
-      if (queueUnknownStop.value) await onCancel();
+      if (attempt && queue.stopAttempt.value === attempt) await onCancel();
     })]);
   }
   queueRecoveryModal = Modal.info({
@@ -1844,6 +1848,9 @@ function showQueueRecovery(includeRejected = false): boolean {
   return true;
 }
 watch(() => [props.workspaceId, props.sessionId, props.active], closeQueueRecovery);
+watch(queue.stopAttempt, (attempt) => {
+  if (queueStopRecoveryAttempt && queueStopRecoveryAttempt !== attempt) closeQueueRecovery();
+}, { flush: "sync" });
 function showQueueError(error: unknown) {
   if (showQueueRecovery(true)) return;
   message.error(error instanceof ApiError && error.status === 507 ? t("agent.client.queueRetentionFull") : error instanceof Error ? error.message : String(error));
@@ -2236,7 +2243,6 @@ watch(
       timelineRequestSequence = 0;
       pendingRunController.stop();
       sending.value = false;
-      cancelling.value = false;
       pendingAttempt.value = null;
       awaitingRunStateRunId.value = null;
       terminalRunIds.value = new Set();

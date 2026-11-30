@@ -415,6 +415,7 @@ export default {
       queueCleared: "已清空 {count} 条等待消息",
       queueStateLoading: "正在加载消息状态，请稍后再次发送。",
       queuePendingCount: "有 {count} 条消息等待处理",
+      queueStopStateLoading: "正在等待运行实例信息，请稍后再试停止。",
       queueStopPending: "停止确认中，正在等待当前执行退出。暂不能发送消息。",
       queueStopUnknown: "停止状态未知。请检查运行服务连接并重试原停止操作；若仍无法确认，请停止服务后进行离线排他维护，不要强制恢复执行。",
       queueSubmissionUnknown: "消息是否已接收尚未确认。提交副本和图片已保留，请查询或使用原请求重试，勿重复发送。",

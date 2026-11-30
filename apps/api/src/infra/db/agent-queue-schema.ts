@@ -2,7 +2,11 @@ import Database from "better-sqlite3";
 import type { Db } from "./db.js";
 
 /** Independent DataDir authority: never cascade/drop it with the Agent domain. */
-export const AGENT_QUEUE_INDEPENDENT_TABLES = ["agent_attachment_publication_intent", "agent_runtime_instance"] as const;
+export const AGENT_QUEUE_REQUIRED_INDEPENDENT_TABLES = ["agent_attachment_publication_intent", "agent_runtime_instance"] as const;
+export const AGENT_QUEUE_INDEPENDENT_TABLES = [
+  ...AGENT_QUEUE_REQUIRED_INDEPENDENT_TABLES,
+  "agent_runtime_restart_retirement",
+] as const;
 export const LEGACY_AGENT_QUEUE_DOMAIN_TABLES = ["agent_session_queue_control", "agent_user_message_receipt", "agent_user_message_receipt_attachment", "agent_queue_operation", "agent_interactive_run_input", "agent_queue_input_binding", "agent_queue_model_input", "agent_run_runtime_admission", "agent_session_stop_barrier", "agent_session_stop_target"] as const;
 export const AGENT_QUEUE_DOMAIN_TABLES = LEGACY_AGENT_QUEUE_DOMAIN_TABLES.filter(table =>
   table !== "agent_interactive_run_input" && table !== "agent_queue_model_input");
@@ -46,6 +50,13 @@ create table agent_runtime_instance (
     and exit_proof_id is not null and exit_proof_json is not null and exit_observed_at is not null)
     or (state<>'exited' and exit_proof_kind is null and exit_proof_id is null
     and exit_proof_json is null and exit_observed_at is null), 0))
+);
+
+create table agent_runtime_restart_retirement (
+  runtime_instance_id text primary key not null references agent_runtime_instance(runtime_instance_id) on delete restrict,
+  replacement_runtime_instance_id text not null references agent_runtime_instance(runtime_instance_id) on delete restrict,
+  retired_at integer not null,
+  check(runtime_instance_id <> replacement_runtime_instance_id)
 );
 `;
 const domainDdl = (legacyV26 = false, legacyInputState = false) => `

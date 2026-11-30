@@ -12,7 +12,7 @@ import Panel from "./AgentMessageQueuePanel.vue";
 import { useAgentMessageQueue, type QueueSubmission } from "./useAgentMessageQueue";
 
 const identity = { agentId: "server-agent", providerId: "server-provider", modelId: "server-model" };
-function snapshot(overrides: Partial<AgentMessageQueueSnapshot> = {}): AgentMessageQueueSnapshot {
+function snapshot(overrides: Partial<api.AgentMessageQueuePollSnapshot> = {}): api.AgentMessageQueuePollSnapshot {
   return { workspaceId: "queue-w", sessionId: "queue-s", queueVersion: 0, stopGeneration: "0".repeat(64), pendingCount: 0, pendingBytes: 0, inputIdentity: null, pendingIdentity: null, stop: { state: "none", unresolvedOperationCount: 0, unresolvedTargetCount: 0, code: null }, items: [], ...overrides };
 }
 function accepted(queue = snapshot()): AgentAcceptUserMessageResponse {
@@ -132,13 +132,49 @@ test("507 是明确拒收，草稿副本由输入框保留，不进入未知重�
   const f = fixture({ acceptAgentUserMessage: async () => { throw new ApiError({ message: "retention full", status: 507 }); } });
   try { await assert.rejects(f.queue.submit(submission())); assert.equal(f.queue.unknownSubmission.value, null); } finally { f.wrapper.unmount(); }
 });
-test("Stop：未知结果复用原 operationId，成功后新 Stop 使用新 ID，且不带版本", async () => {
-  const bodies: Array<{ workspaceId: string; operationId: string }> = [];
-  const f = fixture({ stopAgentMessageQueue: async (_id, body) => { bodies.push(body); if (bodies.length === 1) throw new ApiError({ message: "timeout" }); return { stopOperation: { operationId: body.operationId, acceptedQueueVersion: 1, targetCount: 0 }, queue: snapshot({ }) }; } });
+test("Stop：同代重试冻结 operationId 和 runtimeGeneration，成功后新 Stop 使用新 ID", async () => {
+  const bodies: Array<Parameters<typeof api.stopAgentMessageQueue>[1]> = [];
+  const runningQueue = snapshot({ runtimeGeneration: "runtime-a" });
+  const f = fixture({ stopAgentMessageQueue: async (_id, body) => {
+    bodies.push(body);
+    if (bodies.length === 1) throw new ApiError({ message: "timeout" });
+    return { stopOperation: { operationId: body.operationId, acceptedQueueVersion: 1, targetCount: 0 }, queue: runningQueue };
+  } });
   try {
+    f.queue.apply(runningQueue);
     await assert.rejects(f.queue.stop()); assert.equal(f.queue.stopBlocked.value, true);
-    await f.queue.stop(); assert.equal(bodies[0]!.operationId, bodies[1]!.operationId); assert.deepEqual(Object.keys(bodies[1]!).sort(), ["operationId", "workspaceId"]);
+    await f.queue.stop(); assert.deepEqual(bodies[0], bodies[1]);
+    assert.deepEqual(Object.keys(bodies[1]!).sort(), ["operationId", "runtimeGeneration", "workspaceId"]);
+    assert.equal(bodies[1]!.runtimeGeneration, "runtime-a");
     await f.queue.stop(); assert.notEqual(bodies[1]!.operationId, bodies[2]!.operationId);
+  } finally { f.wrapper.unmount(); }
+});
+test("Stop 等到可信代次；先发的轮询可以使后来创建的旧代尝试失效", async () => {
+  const nextPoll = deferred<AgentMessageQueueSnapshot>();
+  const oldStop = deferred<Awaited<ReturnType<typeof api.stopAgentMessageQueue>>>();
+  const bodies: Array<Parameters<typeof api.stopAgentMessageQueue>[1]> = [];
+  const f = fixture({ getAgentMessageQueue: () => nextPoll.promise, stopAgentMessageQueue: (_id, body) => {
+    bodies.push(body); return oldStop.promise;
+  } });
+  try {
+    assert.equal(await f.queue.stop(), false, "no Stop before the first snapshot");
+    f.queue.apply(snapshot());
+    assert.equal(await f.queue.stop(), false, "a legacy snapshot cannot authorize an unfenced Stop");
+    assert.equal(bodies.length, 0);
+    assert.equal(f.queue.unknownStop.value, false);
+    f.queue.apply(snapshot({ runtimeGeneration: "runtime-a" }));
+    f.scope.active = true; await settle();
+    const poll = f.queue.refresh();
+    const stop = f.queue.stop();
+    assert.equal(bodies[0]?.runtimeGeneration, "runtime-a");
+    assert.equal(f.queue.stopInFlight.value, true);
+    nextPoll.resolve(snapshot({ runtimeGeneration: "runtime-b" }));
+    await poll;
+    assert.equal(f.queue.snapshot.value?.runtimeGeneration, "runtime-b");
+    assert.equal(f.queue.unknownStop.value, false);
+    assert.equal(f.queue.stopInFlight.value, false);
+    oldStop.reject(new Error("late result from old generation"));
+    assert.equal(await stop, false);
   } finally { f.wrapper.unmount(); }
 });
 test("公共 API：坏的成功响应被判为结果未知，不伪造接收失败或运行 ID", async () => {

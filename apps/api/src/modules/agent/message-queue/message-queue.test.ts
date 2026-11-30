@@ -111,15 +111,16 @@ for (const image of [false,true]) test(`in-flight ordinary ${image?"image":"text
   f.publications.publishAndCommit=async(...args)=>{entered();await gate;return publish(...args);};
   const pending=f.service.accept(scope.sessionId,{...scope,clientRequestId:"old",text:"hello",images:image?[await f.upload()]:[]});
   const rejected=assert.rejects(pending,errorIs(409,"AGENT_QUEUE_STOP_GENERATION_CHANGED")); await started;
-  f.service.stop(scope,"crossed-stop");release();await rejected;
+  f.service.stop(scope, "crossed-stop", f.runtimeInstanceId);release();await rejected;
   assert.equal(f.enqueued.length,0);assert.equal(f.store.snapshot(scope).pendingCount,0);
 });
 
 test("Stop clears supplements, rejects pending/unknown inputs, and replay never re-targets",async t=>{
   const f=await queueFixture(t); const first=await f.accept("first"); await f.accept("extra");
-  const stopped=f.service.stop(scope,"stop");assert.equal(stopped.queue.pendingCount,0);assert.equal(stopped.queue.stop.state,"pending");
+  const stopped=f.service.stop(scope, "stop", f.runtimeInstanceId);assert.equal(stopped.queue.pendingCount,0);assert.equal(stopped.queue.stop.state,"pending");
   await assert.rejects(f.accept("blocked"),errorIs(409,"AGENT_SESSION_STOP_PENDING"));
-  f.db.prepare("update agent_session_stop_barrier set state='unknown' where operation_id='stop'").run();
+  const { record } = f.runtime.stopSession({ ...scope, rootSessionId: scope.sessionId, operationId: "stop" });
+  f.runtimeStore.markGroupUnknown(record, f.runtimeInstanceId, "transport_unavailable");
   await assert.rejects(f.accept("blocked-again"),errorIs(409,"AGENT_SESSION_STOP_UNKNOWN"));
   assert.equal((await f.service.accept(scope.sessionId,{...scope,clientRequestId:"first",text:"hello"})).receipt.id,first.receipt.id);
   assert.equal(f.service.stop(scope,"stop").stopOperation.operationId,"stop");
@@ -155,7 +156,7 @@ test("dropping image supplements preserves publication retention charge and form
 test("Stop wins over a late terminal-failure notice without changing its terminal tuple", async t => {
   const f = await queueFixture(t), first = await f.accept("stop-notice");
   assert.equal(first.receipt.status, "injected"); const runId = first.receipt.runId; await f.accept("discarded");
-  f.service.stop(scope, "stop-before-failure-notice");
+  f.service.stop(scope, "stop-before-failure-notice", f.runtimeInstanceId);
   const before = getRunRecord(f.db, first.receipt.runId)!;
   assert.equal(updateMessageRunNotice(f.db, { ...scope, runId,
     runNoticeText: "budget_exhausted", terminalFailure: true, updatedAt: Date.now() }), "ignored");

@@ -19,6 +19,7 @@ export type RuntimeControlPort = {
   enqueueRun(run: AgentRuntimeRun): void | Promise<void>;
   cancelSession(sessionId: string): void | Promise<void>;
   reconcileStops?(): Promise<void>;
+  ownsRunInCurrentRuntime?(runId: string): boolean;
   /** 删除工作区时使用的窄 drain 能力；普通用户取消不需要等待。 */
   cancelSessionAndWait?(input: {
     sessionId: string;

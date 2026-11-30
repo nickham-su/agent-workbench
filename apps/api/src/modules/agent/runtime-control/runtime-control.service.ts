@@ -34,6 +34,9 @@ export class AgentRuntimeControlService implements AgentRuntimePort {
     openAdmission() { if (this.runtimeInstanceId)
         this.accepting = true; }
     get currentRuntimeInstanceId() { return this.runtimeInstanceId; }
+    ownsRunInCurrentRuntime(runId: string) {
+        return !!this.runtimeInstanceId && this.store.belongsToRuntime(runId, this.runtimeInstanceId);
+    }
     blockAdmission() { this.accepting = false; }
     async enqueueRun(run: AgentRuntimeRun) {
         if (!this.accepting || !this.runtimeInstanceId)
@@ -67,6 +70,10 @@ export class AgentRuntimeControlService implements AgentRuntimePort {
             const blocked = this.store.db.prepare(`select 1 from agent_session_stop_barrier where root_session_id=? and state<>'quiescent' union all select 1 from agent_session_stop_target where target_session_id=? and state<>'quiescent' limit 1`).get(input.sessionId, input.sessionId);
             if (!blocked)
                 return true;
+            // Workspace deletion needs physical proof. An unreachable older
+            // instance cannot provide it via the current Worker, so don't wait.
+            if (this.runtimeInstanceId && this.store.hasUnreachablePhysicalStop(input.sessionId, this.runtimeInstanceId))
+                return false;
             const remaining = deadline - this.now();
             if (remaining <= 0)
                 return false;
@@ -88,6 +95,7 @@ export class AgentRuntimeControlService implements AgentRuntimePort {
         operationId: string;
         reason?: "user_stop" | "recovery_required";
         clearQueued?: boolean;
+        replayOnly?: boolean;
     }) {
         this.assertOutsideTransaction();
         const stopped = this.store.stop(input, runIds => this.settleClosedRuns(input.workspaceId, runIds, input.reason === "recovery_required"));
@@ -120,10 +128,19 @@ export class AgentRuntimeControlService implements AgentRuntimePort {
             this.publishCommittedTerminalConvergence?.(params, result);
     }
     recover() {
+        this.recoverUnretired();
+    }
+    recoverAfterRestart() {
+        if (!this.runtimeInstanceId || this.store.getInstance(this.runtimeInstanceId)?.state !== "ready")
+            throw new Error("Agent startup recovery requires a ready runtime instance");
+        this.recoverUnretired(this.runtimeInstanceId);
+    }
+    private recoverUnretired(replacementRuntimeInstanceId?: string) {
         this.assertOutsideTransaction();
         this.store.recoverUnretired(
             (workspaceId, runIds) => this.settleClosedRuns(workspaceId, runIds, true),
             results => this.publishConvergences(results),
+            replacementRuntimeInstanceId,
         );
     }
     startReconciler() {
@@ -183,9 +200,7 @@ export class AgentRuntimeControlService implements AgentRuntimePort {
                 const retry = this.retries.get(key);
                 if (retry && retry.nextAt > this.now())
                     continue;
-                const unfinished = this.store.db.prepare(`select 1 from agent_session_stop_target where workspace_id=? and root_session_id=? and operation_id=? and runtime_instance_id=? and state<>'quiescent' limit 1`)
-                    .get(record.workspaceId, record.rootSessionId, record.operationId, runtimeInstanceId);
-                if (!unfinished) {
+                if (!this.store.hasStopGroupToReconcile(record, runtimeInstanceId)) {
                     this.retries.delete(key);
                     continue;
                 }

@@ -49,6 +49,7 @@ export async function registerAgentModule(app: FastifyInstance, ctx: AppContext)
     const workerClient = new AgentWorkerClient({
       workerOrigin: `http://${ctx.agentWorkerHost}:${ctx.agentWorkerPort}`,
       workerSocketPath: ctx.agentWorkerSocketPath,
+      resolveWorkerSocketPath: expectedRuntimeInstanceId => workerManager?.resolveWorkerSocketPath(expectedRuntimeInstanceId) ?? null,
       internalToken: ctx.agentInternalToken,
       responseValidation: ctx.agentWorkerResponseValidation,
       logger: app.log
@@ -75,7 +76,7 @@ export async function registerAgentModule(app: FastifyInstance, ctx: AppContext)
         runtimeControlStore.createInstance({runtimeInstanceId,ownerApiInstanceId,runtimeKind:"worker"},processIdentity);
       },
       onRuntimeReady: async (runtimeInstanceId, processIdentity) => {
-        const handshake = await workerClient.getRuntimeIdentity();
+        const handshake = await workerClient.getRuntimeIdentity(runtimeInstanceId);
         if (handshake.runtimeInstanceId !== runtimeInstanceId) throw new Error("AGENT_RUNTIME_INSTANCE_MISMATCH");
         runtimeControlStore.readyInstance(runtimeInstanceId,processIdentity);
         runtimeControl.ready(runtimeInstanceId, false);
@@ -92,7 +93,7 @@ export async function registerAgentModule(app: FastifyInstance, ctx: AppContext)
         if (closing) return;
         const recoveryEpoch = runtimeRecoveryEpoch;
         try {
-          runtimeControl.recover();
+          runtimeControl.recoverAfterRestart();
           await recoverAfterAgentRuntimeReady({
             runtime,
             generation,
@@ -217,7 +218,7 @@ export async function registerAgentModule(app: FastifyInstance, ctx: AppContext)
   if (!workerManager) {
     app.addHook("onListen", async () => {
       try {
-      runtimeControl.recover();
+      runtimeControl.recoverAfterRestart();
       await startupCoordinator.recoverWhenRuntimeReady(runtime,1);
       await runtimeControl.reconcileStops();
       if (closing) return;

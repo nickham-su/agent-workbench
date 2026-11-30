@@ -35,6 +35,7 @@ const canonicalJson = (value: unknown): string => {
 };
 import { request as httpRequest } from "node:http";
 import path from "node:path";
+import { tmpdir } from "node:os";
 import fs from "node:fs/promises";
 import type { FastifyBaseLogger } from "fastify";
 import { AgentWorkerEndpoints } from "@agent-workbench/shared/internal-contracts/endpoints";
@@ -46,6 +47,7 @@ type WorkerLifecycleCapture = { occurredAt: number; targetIdentityQuality: "exac
 type WorkerLiveSnapshot = { snapshotAt: number; activeCount: number; queueLength: number; concurrency: number; runnerMode: "agent_worker"; analyticsProducerGeneration: string | null; childEpoch: number };
 type WorkerLifecycleIntent = { version: 2; signal: AnalyticsSignalEvent; legacy?: boolean };
 type ChildLifetime = {
+  socketPath: string;
   generation: string;
   runtimeInstanceId: string;
   epoch: number;
@@ -116,6 +118,41 @@ export function buildAgentWorkerSpawnEnv(params: {
     AWB_AGENT_RUNTIME_INSTANCE_ID: params.runtimeInstanceId,
     AWB_AGENT_REPO_ROOT: params.repoRoot
   };
+}
+
+// sockaddr_un reserves a terminator. Linux has 108 bytes, macOS/BSD 104.
+const WORKER_SOCKET_PATH_LIMIT = process.platform === "linux" ? 107 : 103;
+const MIN_SOCKET_ID_BYTES = 12; // 72 bits of the per-instance hash, even in tight directories.
+const MAX_SOCKET_ID_BYTES = 16;
+const socketNameBudget = (directory: string) => WORKER_SOCKET_PATH_LIMIT - (Buffer.byteLength(path.join(directory, "_")) - 1);
+
+/** The configured path supplies the directory and namespace, not a shared socket inode. */
+export function workerInstanceSocketPath(configured: string, runtimeInstanceId: string): string | null {
+  if (!configured) return ""; // TCP remains available to explicit callers and test fixtures.
+  const directory = path.dirname(configured);
+  const basename = path.basename(configured);
+  const id = createHash("sha256").update(configured).update("\0").update(runtimeInstanceId).digest("base64url").slice(0, MAX_SOCKET_ID_BYTES);
+  const budget = socketNameBudget(directory);
+  const named = `aw-${id}.sock`;
+  if (named.length <= budget && named !== basename) return path.join(directory, named);
+  if (budget < MIN_SOCKET_ID_BYTES) return null;
+  const compact = id.slice(0, budget);
+  // Never listen on the original configured name, even if the hash happens to match.
+  return compact === basename ? null : path.join(directory, compact);
+}
+
+async function allocateWorkerSocketPath(configured: string, runtimeInstanceId: string): Promise<string> {
+  const socketPath = workerInstanceSocketPath(configured, runtimeInstanceId);
+  if (socketPath !== null) return socketPath;
+  const prefix = path.resolve(tmpdir(), "awb-w-");
+  // mkdtemp appends six characters and creates a private directory (0700).
+  const budget = socketNameBudget(`${prefix}XXXXXX`);
+  if (budget < MIN_SOCKET_ID_BYTES) throw new Error("AGENT_WORKER_SOCKET_TEMP_DIRECTORY_TOO_LONG");
+  const directory = await fs.mkdtemp(prefix);
+  // Node can unlink the old path on close. Use a distinct basename even if
+  // that path's parent is replaced. The Manager never reclaims these entries.
+  const id = createHash("sha256").update(runtimeInstanceId).digest("base64url").slice(0, Math.min(budget, MAX_SOCKET_ID_BYTES));
+  return path.join(directory, id);
 }
 
 /** Keep restart history until health *and* ready orchestration both succeed. */
@@ -200,6 +237,12 @@ export class AgentWorkerProcessManager {
     } catch { return false; }
   }
 
+  resolveWorkerSocketPath(expectedRuntimeInstanceId?: string): string | null {
+    const current = this.child && this.childLifetimes.get(this.child);
+    if (!current || current.exited || (expectedRuntimeInstanceId && current.runtimeInstanceId !== expectedRuntimeInstanceId)) return null;
+    return current.socketPath;
+  }
+
   async start() {
     if (this.startPromise) return this.startPromise;
     this.startPromise = this.startInternal().finally(() => { this.startPromise = null; });
@@ -242,6 +285,8 @@ export class AgentWorkerProcessManager {
     if (this.stopping || this.child) return;
     const analyticsProducerGeneration = randomUUID();
     const runtimeInstanceId = randomUUID();
+    const socketPath = await allocateWorkerSocketPath(this.params.socketPath, runtimeInstanceId);
+    if (this.stopping || this.child) return;
     const spawnObservedAt = Date.now();
     const spawnNonce = randomUUID();
     this.params.onRuntimeStarting?.(runtimeInstanceId,{pid:null,spawnObservedAt,spawnNonce});
@@ -254,7 +299,7 @@ export class AgentWorkerProcessManager {
         dataDir: this.params.dataDir,
         workerHost: this.params.workerHost,
         workerPort: this.params.workerPort,
-        socketPath: this.params.socketPath,
+        socketPath,
         workerConcurrency: this.params.workerConcurrency,
         apiOrigin: this.params.apiOrigin,
         internalToken: this.params.internalToken,
@@ -280,7 +325,7 @@ export class AgentWorkerProcessManager {
     });
     let resolveExit!: () => void;
     const lifetime: ChildLifetime = {
-      generation: analyticsProducerGeneration, runtimeInstanceId, epoch: childEpoch, exited: false, failedToSpawn: false,
+      generation: analyticsProducerGeneration, runtimeInstanceId, socketPath, epoch: childEpoch, exited: false, failedToSpawn: false,
       exit: new Promise<void>((resolve) => { resolveExit = resolve; }),
       controlled: false, suppressRestart: false,
     };
@@ -313,7 +358,7 @@ export class AgentWorkerProcessManager {
     });
 
     try {
-      await (this.params.waitForWorkerReady?.() ?? this.waitUntilReady());
+      await (this.params.waitForWorkerReady?.() ?? this.waitUntilReady(child, socketPath));
       if (lifetime.failedToSpawn) throw new Error("AGENT_WORKER_SPAWN_FAILED");
       if (this.stopping || lifetime.exited || this.child !== child) return;
       await this.params.onRuntimeReady?.(runtimeInstanceId,{pid:child.pid ?? null,spawnObservedAt,spawnNonce});
@@ -324,6 +369,7 @@ export class AgentWorkerProcessManager {
         // A health endpoint alone is insufficient: a failed ready hook means
         // this generation never became operational, so preserve restart backoff.
         resetRestartState: () => {
+          if (this.stopping || lifetime.exited || this.child !== child) return;
           this.restartAttempt = 0;
           this.recentFailureTs = [];
         },
@@ -436,7 +482,9 @@ export class AgentWorkerProcessManager {
   }
 
   private async emitWorkerSnapshot(child: ChildProcess, childEpoch: number) {
-    const snapshot = await this.readWorkerSnapshot();
+    const lifetime = this.childLifetimes.get(child);
+    if (!lifetime) return;
+    const snapshot = await this.readWorkerSnapshot(lifetime.socketPath);
     // Do not let an in-flight A request populate the snapshot cache for B.
     if (!snapshot || this.stopping || this.child !== child || this.childEpoch !== childEpoch) return;
     this.lastLiveSnapshot = { ...snapshot, childEpoch };
@@ -446,16 +494,16 @@ export class AgentWorkerProcessManager {
     this.tryDispatchAnalytics({ ...base, fingerprint: createHash("sha256").update(canonicalJson(base)).digest("hex") } as AnalyticsSignalEvent);
   }
 
-  private async readWorkerSnapshot(): Promise<Omit<WorkerLiveSnapshot, "childEpoch"> | null> {
+  private async readWorkerSnapshot(socketPath: string): Promise<Omit<WorkerLiveSnapshot, "childEpoch"> | null> {
     try {
-      if (!this.params.socketPath) {
+      if (!socketPath) {
         const response = await fetch(`http://${this.params.workerHost}:${this.params.workerPort}/_internal/analytics-snapshot`, { headers: { "x-awb-agent-internal-token": this.params.internalToken }, signal: AbortSignal.timeout(750) });
         if (!response.ok) return null;
         const value = await response.json() as Record<string, unknown>;
         return typeof value.snapshotAt === "number" && typeof value.activeCount === "number" && typeof value.queueLength === "number" && typeof value.concurrency === "number" && value.runnerMode === "agent_worker" ? { ...value, analyticsProducerGeneration: typeof value.analyticsProducerGeneration === "string" ? value.analyticsProducerGeneration : null } as WorkerLiveSnapshot : null;
       }
       return await new Promise((resolve) => {
-        const req = httpRequest({ socketPath: this.params.socketPath, path: "/_internal/analytics-snapshot", headers: { "x-awb-agent-internal-token": this.params.internalToken } }, (res) => {
+        const req = httpRequest({ socketPath, path: "/_internal/analytics-snapshot", headers: { "x-awb-agent-internal-token": this.params.internalToken } }, (res) => {
           let body = ""; res.on("data", (chunk) => { body += chunk; }); res.on("end", () => { try { const value = JSON.parse(body) as Record<string, unknown>; resolve((res.statusCode === 200 && typeof value.snapshotAt === "number" && typeof value.activeCount === "number" && typeof value.queueLength === "number" && typeof value.concurrency === "number" && value.runnerMode === "agent_worker") ? { ...value, analyticsProducerGeneration: typeof value.analyticsProducerGeneration === "string" ? value.analyticsProducerGeneration : null } as WorkerLiveSnapshot : null); } catch { resolve(null); } });
         });
         req.setTimeout(750, () => { req.destroy(); resolve(null); }); req.on("error", () => resolve(null)); req.end();
@@ -675,26 +723,37 @@ export class AgentWorkerProcessManager {
 
     this.restartTimer = setTimeout(() => {
       this.restartTimer = null;
-      if (this.stopping) return;
-      void this.start().catch((err) => {
-        this.params.logger.error({ err }, "agent-worker restart failed");
-        this.tryEmitWorkerEvent("restart_failed", this.activeRestartAttemptId);
-        this.handleUnexpectedExit();
-      });
+      void this.restartAfterCurrentStart();
     }, delay);
   }
 
-  private async waitUntilReady() {
+  private async restartAfterCurrentStart() {
+    // The exited child's ready hook can outlive the backoff. Do not merge
+    // this restart into that child's (already obsolete) start promise.
+    await this.startPromise?.catch(() => undefined);
+    if (this.stopping || this.child || this.restartTimer) return;
+    try {
+      await this.start();
+    } catch (err) {
+      if (this.stopping) return;
+      this.params.logger.error({ err }, "agent-worker restart failed");
+      this.tryEmitWorkerEvent("restart_failed", this.activeRestartAttemptId);
+      this.handleUnexpectedExit();
+    }
+  }
+
+  private async waitUntilReady(child: ChildProcess, socketPath: string) {
     const origin = `http://${this.params.workerHost}:${this.params.workerPort}`;
     const deadline = Date.now() + 10_000;
     while (Date.now() < deadline) {
       if (this.stopping) throw new Error("AGENT_WORKER_STOPPING");
+      if (this.child !== child) return;
       try {
-        if (this.params.socketPath) {
+        if (socketPath) {
           const ok = await new Promise<boolean>((resolve) => {
             const req = httpRequest(
               {
-                socketPath: this.params.socketPath,
+                socketPath,
                 path: AgentWorkerEndpoints.health.path,
                 method: AgentWorkerEndpoints.health.method,
                 headers: {

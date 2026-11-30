@@ -27,7 +27,8 @@ export type QueueSubmissionHandoff = {
 // A real Session can mount before its draft Pane publishes the first attempt.
 // Reactive publication, not a one-time lookup at mount, is the ownership handoff.
 const submissionHandoffs = shallowReactive(new Map<string, QueueSubmissionHandoff>());
-const uncertainStops = new Map<string, string>();
+type StopAttempt = { operationId: string; runtimeGeneration: string };
+const uncertainStops = shallowReactive(new Map<string, StopAttempt>());
 const keyOf = (scope: Scope) => JSON.stringify([scope.workspaceId, scope.sessionId]);
 const uncertain = (error: unknown) => !(error instanceof ApiError) || error.status == null || (error.status >= 500 && error.status !== 507);
 
@@ -42,12 +43,16 @@ function versionedQueueFields(q: AgentMessageQueueSnapshot) {
 }
 
 export function useAgentMessageQueue(getScope: () => Scope, api = queueApi) {
-  const snapshot = shallowRef<AgentMessageQueueSnapshot | null>(null);
+  const snapshot = shallowRef<queueApi.AgentMessageQueuePollSnapshot | null>(null);
   const error = ref<unknown>(null);
   const handoff = computed(() => submissionHandoffs.get(keyOf(getScope())) ?? null);
   const unknownSubmission = computed(() => handoff.value && (handoff.value.phase === "sending" || handoff.value.phase === "unknown") ? handoff.value.submission : null);
-  const unknownStop = ref(false);
-  const busy = ref(false);
+  const stopAttempt = computed(() => uncertainStops.get(keyOf(getScope())));
+  const activeStop = shallowRef<StopAttempt>();
+  const unknownStop = computed(() => !!stopAttempt.value);
+  const stopInFlight = computed(() => !!activeStop.value && activeStop.value === stopAttempt.value);
+  const actionBusy = ref(false);
+  const busy = computed(() => actionBusy.value || stopInFlight.value);
   let generation = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let abort: AbortController | undefined;
@@ -56,9 +61,13 @@ export function useAgentMessageQueue(getScope: () => Scope, api = queueApi) {
   const stopBlocked = computed(() => unknownStop.value || snapshot.value?.stop.state === "pending" || snapshot.value?.stop.state === "unknown");
   const historyBlocked = computed(() => !snapshot.value || stopBlocked.value || !!unknownSubmission.value || snapshot.value.pendingCount > 0);
   const identity = computed(() => snapshot.value?.inputIdentity ?? snapshot.value?.pendingIdentity ?? null);
-  function apply(next: AgentMessageQueueSnapshot, scope = getScope(), token = generation) {
+  function apply(next: queueApi.AgentMessageQueuePollSnapshot, scope = getScope(), token = generation, poll?: { runtimeGeneration?: string; attempt?: StopAttempt }) {
     const current = getScope();
     if (stopped || token !== generation || keyOf(scope) !== keyOf(current) || next.workspaceId !== current.workspaceId || next.sessionId !== current.sessionId) return;
+    const before = snapshot.value?.runtimeGeneration;
+    // Only a current poll can replace a known generation. A poll dispatched
+    // before the baseline was established cannot supersede it either.
+    if (before && next.runtimeGeneration && before !== next.runtimeGeneration && (!poll || poll.runtimeGeneration !== before)) return;
     if (snapshot.value && next.queueVersion < snapshot.value.queueVersion) return;
     if (snapshot.value && next.queueVersion === snapshot.value.queueVersion && versionedQueueFields(next) !== versionedQueueFields(snapshot.value)) {
       if (diagnosedConflictVersion !== next.queueVersion) {
@@ -69,7 +78,15 @@ export function useAgentMessageQueue(getScope: () => Scope, api = queueApi) {
       error.value = new ApiError({ message: "Message queue snapshots disagree for the same version", code: "AGENT_QUEUE_SAME_VERSION_CONFLICT" });
       return;
     }
-    snapshot.value = next;
+    if (poll && next.runtimeGeneration) {
+      const key = keyOf(current);
+      const attempt = uncertainStops.get(key);
+      // The Stop can start after dispatch: it is still fenced to the generation
+      // this poll replaces. After remount, the polled attempt may predate the baseline.
+      if (attempt && attempt.runtimeGeneration !== next.runtimeGeneration
+        && (attempt === poll.attempt || attempt.runtimeGeneration === before)) uncertainStops.delete(key);
+    }
+    snapshot.value = before && !next.runtimeGeneration ? { ...next, runtimeGeneration: before } : next;
     error.value = null;
   }
   function schedule() {
@@ -87,16 +104,20 @@ export function useAgentMessageQueue(getScope: () => Scope, api = queueApi) {
     abort?.abort();
     const request = new AbortController();
     abort = request;
-    try { apply(await api.getAgentMessageQueue(scope.sessionId, scope.workspaceId, request.signal), scope, token); }
+    const poll = { runtimeGeneration: snapshot.value?.runtimeGeneration, attempt: uncertainStops.get(keyOf(scope)) };
+    try {
+      const next = await api.getAgentMessageQueue(scope.sessionId, scope.workspaceId, request.signal);
+      if (abort === request && !request.signal.aborted) apply(next, scope, token, poll);
+    }
     catch (cause) { if (token === generation && !request.signal.aborted) error.value = cause; }
     finally { if (token === generation && abort === request) schedule(); }
   }
   async function scopedAction<T>(action: (scope: Scope, token: number, key: string) => Promise<T>): Promise<T> {
     if (busy.value) throw new ApiError({ message: "A queue action is already in progress", code: "AGENT_QUEUE_ACTION_BUSY" });
     const scope = { ...getScope() }, token = generation;
-    busy.value = true;
+    actionBusy.value = true;
     try { return await action(scope, token, keyOf(scope)); }
-    finally { if (token === generation) { busy.value = false; void refresh(); } }
+    finally { if (token === generation) { actionBusy.value = false; void refresh(); } }
   }
   function publishSubmission(submission: QueueSubmission, phase: QueueSubmissionHandoff["phase"], extra: Partial<QueueSubmissionHandoff> = {}) {
     const key = keyOf({ ...getScope(), workspaceId: submission.payload.workspaceId, sessionId: submission.sessionId });
@@ -157,20 +178,30 @@ export function useAgentMessageQueue(getScope: () => Scope, api = queueApi) {
     });
   }
   async function stop() {
-    return scopedAction(async (scope, token, key) => {
-      const operationId = uncertainStops.get(key) ?? createAgentClientRequestId();
-      uncertainStops.set(key, operationId);
-      unknownStop.value = true;
-      try {
-        const result = await api.stopAgentMessageQueue(scope.sessionId, { workspaceId: scope.workspaceId, operationId });
-        uncertainStops.delete(key);
-        if (token === generation) unknownStop.value = false;
-        apply(result.queue, scope, token);
-      } catch (cause) {
-        if (!uncertain(cause)) { uncertainStops.delete(key); if (token === generation) unknownStop.value = false; }
-        throw cause;
+    if (busy.value) return false;
+    const scope = { ...getScope() }, token = generation, key = keyOf(scope);
+    const runtimeGeneration = snapshot.value?.runtimeGeneration;
+    if (!runtimeGeneration) { void refresh(); return false; }
+    const attempt = uncertainStops.get(key) ?? { operationId: createAgentClientRequestId(), runtimeGeneration };
+    uncertainStops.set(key, attempt);
+    activeStop.value = attempt;
+    try {
+      const result = await api.stopAgentMessageQueue(scope.sessionId, { workspaceId: scope.workspaceId, ...attempt });
+      if (uncertainStops.get(key) !== attempt) return false;
+      uncertainStops.delete(key);
+      apply(result.queue, scope, token);
+      return true;
+    } catch (cause) {
+      if (uncertainStops.get(key) !== attempt) return false;
+      if (!uncertain(cause)) uncertainStops.delete(key);
+      if (cause instanceof ApiError && cause.code === "AGENT_RUNTIME_INSTANCE_MISMATCH") return false;
+      throw cause;
+    } finally {
+      if (activeStop.value === attempt) {
+        activeStop.value = undefined;
+        if (token === generation && snapshot.value?.runtimeGeneration === attempt.runtimeGeneration) void refresh();
       }
-    });
+    }
   }
   async function cancel(receiptId: string) {
     return scopedAction(async (scope, token) => {
@@ -183,12 +214,10 @@ export function useAgentMessageQueue(getScope: () => Scope, api = queueApi) {
   // getScope also reads Run state. Compare primitive sources, not a fresh array,
   // so an unrelated Run snapshot cannot reset the scope or in-flight controls.
   watch([() => getScope().workspaceId, () => getScope().sessionId], () => {
-    generation++; diagnosedConflictVersion = null; abort?.abort(); clearTimeout(timer); snapshot.value = null; error.value = null; busy.value = false;
-    const key = keyOf(getScope());
-    unknownStop.value = uncertainStops.has(key);
+    generation++; diagnosedConflictVersion = null; abort?.abort(); clearTimeout(timer); snapshot.value = null; error.value = null; actionBusy.value = false; activeStop.value = undefined;
     void refresh();
   }, { immediate: true });
   watch([() => getScope().active, () => getScope().running], () => { if (getScope().active) void refresh(); else { clearTimeout(timer); abort?.abort(); } });
   onBeforeUnmount(() => { stopped = true; generation++; clearTimeout(timer); abort?.abort(); document.removeEventListener("visibilitychange", visible); });
-  return { handoff, acknowledgeHandoff, snapshot, error, busy, identity, stopBlocked, historyBlocked, unknownSubmission, unknownStop, apply, refresh, submit, resolveUnknown, clear, stop, cancel };
+  return { handoff, acknowledgeHandoff, snapshot, error, busy, identity, stopBlocked, historyBlocked, unknownSubmission, unknownStop, stopAttempt, stopInFlight, apply, refresh, submit, resolveUnknown, clear, stop, cancel };
 }

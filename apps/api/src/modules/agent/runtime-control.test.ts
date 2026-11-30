@@ -16,6 +16,7 @@ import { deleteWorkspaceAgentData } from "../../infra/db/workspace-agent-data-cl
 import { AgentMessageConflictError, moveMessageHead, appendMessage, forkMessageSession, forkHistoricalMessageSession, forkStableSourceSession, revertBeforeUserMessage, setManualMessageSessionTitle, createMessageSession, createMessageRunRecord, startMessageRun, getRunRecord, persistRunTerminalIntent, convergeRunTerminal } from "./agent-message.store.js";
 import { AgentRuntimeControlStore, assertSessionRuntimeUnblocked, type RuntimeStopRecord } from "./runtime-control/runtime-control.store.js";
 import { AgentRuntimeControlService } from "./runtime-control/runtime-control.service.js";
+import { AgentMessageQueueStore } from "./message-queue/message-queue.store.js";
 import { SqliteRunLifecyclePersistence } from "./lifecycle/sqlite-run-lifecycle-persistence.js";
 import { AgentRuntime } from "./agent.runtime.js";
 function fixture(t: TestContext) {
@@ -195,6 +196,86 @@ test("partial groups and new ready incarnation cannot turn old unknown into quie
     f.exit(b);
     assert.equal(f.state("stop"), "quiescent");
     assert.deepEqual(f.db.pragma("foreign_key_check"), []);
+});
+test("Worker replacement releases only its predecessors' targets, not current Stops or physical Workspace protection", async t => {
+    const f = fixture(t);
+    const previous = f.instance();
+    const current = f.instance();
+    const root = f.run();
+    const child = f.run("child", "child-run", root.runId);
+    f.store.bindAdmission(root, previous);
+    // Reproduce a persisted mixed-instance Stop; do not rebind historical Runs in production.
+    f.db.prepare("update agent_run_runtime_admission set runtime_instance_id=?,state='bound' where run_id=?").run(current, child.runId);
+    const stillRunning = f.run("current", "still-running");
+    f.store.bindAdmission(stillRunning, current);
+    const unpublishedChild = f.run("unbound-child", "unbound-current-child", stillRunning.runId);
+    const uncovered = f.run("old-uncovered", "uncovered-run");
+    f.store.bindAdmission(uncovered, previous);
+    const requested: string[] = [];
+    let failFirstReady = true;
+    const service = new AgentRuntimeControlService(f.store, {
+        enqueueRun() { assert.fail("recovery must not rerun old work"); },
+        cancelSession() {},
+        async stopRunsAndWait(request): Promise<AgentWorkerStopRunsResponse> {
+            requested.push(request.runtimeInstanceId);
+            assert.equal(request.runtimeInstanceId, current);
+            assert.deepEqual(request.targets, [{ sessionId: child.sessionId, runId: child.runId }]);
+            return { ...f.proof(record, current), state: "unknown", proofId: null, code: "transport_unavailable" };
+        },
+    }, Date.now, ({ runId }) => {
+        if (runId === uncovered.runId && failFirstReady) {
+            failFirstReady = false;
+            throw new Error("first ready interrupted after terminal commit");
+        }
+    });
+    const { record } = service.stopSession({ workspaceId: "w", rootSessionId: root.sessionId, operationId: "mixed" });
+    f.store.markGroupUnknown(record, previous, "transport_unavailable");
+    service.ready(current, false);
+    assert.throws(() => service.recoverAfterRestart(), /first ready interrupted/);
+    assert.equal(f.db.prepare("select count(*) from agent_runtime_restart_retirement").pluck().get(), 0);
+    service.recoverAfterRestart();
+    const queue = new AgentMessageQueueStore(f.db);
+    const pending = queue.snapshot(root);
+    assert.equal(pending.stop.state, "pending", "old unknown must not shadow a current pending target");
+    assert.equal(pending.stop.unresolvedTargetCount, 1);
+    assert.throws(() => assertSessionRuntimeUnblocked(f.db, root.workspaceId, root.sessionId), /not confirmed/);
+    assert.equal(getRunRecord(f.db, uncovered.runId)?.terminalResultCode, "run_startup_recovery_failed");
+    assert.equal(queue.snapshot(uncovered).stop.state, "quiescent");
+    assert.equal(getRunRecord(f.db, stillRunning.runId)?.status, "running");
+    assert.equal(getRunRecord(f.db, unpublishedChild.runId)?.status, "running");
+    assert.equal(f.store.checkAdmission({ ...stillRunning, runtimeInstanceId: current }).admitted, true);
+    assert.deepEqual(f.store.checkAdmission({ ...root, runtimeInstanceId: previous }), { bindingMatches: true, admitted: false });
+    service.recoverAfterRestart();
+    assert.deepEqual(queue.snapshot(root), pending);
+    assert.equal(f.db.prepare("select count(*) from agent_runtime_restart_retirement").pluck().get(), 1);
+    assert.equal(f.db.prepare("select state from agent_run_runtime_admission where run_id=?").pluck().get(root.runId), "retired");
+    const reread = service.stopSession({ workspaceId: "w", rootSessionId: root.sessionId, operationId: "mixed" });
+    assert.deepEqual(reread.record, record);
+    await service.reconcileStops();
+    assert.equal(queue.snapshot(root).stop.state, "unknown", "current Stop can still be unknown");
+    assert.deepEqual(requested, [current]);
+    f.store.confirmStopGroup(record, current, f.proof(record, current));
+    assert.equal(queue.snapshot(root).stop.state, "quiescent");
+    assert.equal(queue.hasUndrainedExecution(child), false);
+    assert.equal(f.state("mixed"), "unknown", "the physical barrier is not falsified");
+    assert.equal(f.store.getInstance(previous)?.state, "ready");
+    const oldTargetCount = () => f.db.prepare("select count(*) from agent_session_stop_target where runtime_instance_id=?").pluck().get(previous);
+    const originalTargetCount = oldTargetCount();
+    assert.equal(originalTargetCount, 2, "both original predecessor targets remain persisted");
+    const nextRun = f.run(root.sessionId, "explicit-new-run");
+    f.store.bindAdmission(nextRun, current);
+    for (const operationId of ["new-stop-1", "new-stop-2"]) {
+        const { record: newStop } = service.stopSession({ workspaceId: root.workspaceId, rootSessionId: root.sessionId, operationId });
+        assert.deepEqual(newStop.targets, [{ sessionId: root.sessionId, runId: nextRun.runId, runtimeInstanceId: current }]);
+    }
+    assert.equal(oldTargetCount(), originalTargetCount);
+    f.exit(current);
+    assert.equal(f.state("mixed"), "unknown", "the predecessor's physical barrier is retained");
+    assert.throws(() => deleteWorkspaceAgentData(f.db, root.workspaceId), /AGENT_WORKSPACE_RUNTIME_STOP_UNCONFIRMED/);
+    assert.equal(await service.cancelSessionAndWait({ sessionId: root.sessionId, timeoutMs: 10_000 }), false);
+    f.exit(previous);
+    assert.equal(f.state("mixed"), "quiescent");
+    assert.equal(await service.cancelSessionAndWait({ sessionId: root.sessionId, timeoutMs: 10_000 }), true);
 });
 test("exact exit evidence resolves all barriers, not only one reconciler page", t => {
     const f = fixture(t);
@@ -397,7 +478,7 @@ test("offline evidence requires original identity and explicit exclusive verific
         kind: string;
     }).kind, "offline_exit");
 });
-test("Runner quiescent preserves Git processStopConfirmed=false, ToolExecution unknown, and filesystem lease deletion protection", async (t) => {
+for (const resolution of ["Runner quiescent", "Worker replacement"] as const) test(`${resolution} preserves Git processStopConfirmed=false, ToolExecution unknown, and filesystem lease deletion protection`, async (t) => {
     const f = fixture(t);
     const scope = f.run();
     const instance = f.instance();
@@ -414,8 +495,15 @@ test("Runner quiescent preserves Git processStopConfirmed=false, ToolExecution u
     await createRepoGitEnvLease({ dataDir, meta });
     const service = new AgentRuntimeControlService(f.store, { enqueueRun() { }, cancelSession() { }, async stopRunsAndWait() { throw new Error("not used"); } });
     const { record } = service.stopSession({ workspaceId: "w", rootSessionId: "s", operationId: "stop" });
-    f.store.confirmStopGroup(record, instance, f.proof(record, instance));
-    assert.equal(f.state("stop"), "quiescent");
+    if (resolution === "Runner quiescent") {
+        f.store.confirmStopGroup(record, instance, f.proof(record, instance));
+        assert.equal(f.state("stop"), "quiescent");
+    } else {
+        service.ready(f.instance(), false);
+        service.recoverAfterRestart();
+        assert.equal(new AgentMessageQueueStore(f.db).snapshot(scope).stop.state, "quiescent");
+        assert.equal(f.state("stop"), "pending", "restart retirement is not physical evidence");
+    }
     assert.deepEqual(f.db.prepare("select status,structured_result_json as result from agent_tool_execution where id='exec'").get(), { status: "unknown", result });
     assert.equal((await inspectRepoGitEnvLease({ dataDir, leaseId: meta.leaseId }))!.state, "unconfirmed");
     await assert.rejects(assertNoRepoGitEnvLeaseHold({ dataDir, workspaceId: "w" }), error => (error as {

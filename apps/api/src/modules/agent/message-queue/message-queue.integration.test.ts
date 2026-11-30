@@ -8,10 +8,14 @@ import Fastify from "fastify";
 import multipart from "@fastify/multipart";
 import swagger from "@fastify/swagger";
 import { Value } from "@sinclair/typebox/value";
-import { AgentAcceptUserMessageResponseSchema, AgentStopMessageQueueResponseSchema, AgentQueueErrorCodeSchema } from "@agent-workbench/shared";
+import {
+  AGENT_QUEUE_RUNTIME_GENERATION_HEADER, AgentAcceptUserMessageResponseSchema, AgentClearMessageQueueResponseSchema,
+  AgentMessageQueueSnapshotSchema, AgentQueueErrorCodeSchema, AgentReceiptResponseSchema, AgentStopMessageQueueResponseSchema,
+} from "@agent-workbench/shared";
 import { registerAuthGuards } from "../../../app/auth.js";
 import { isHttpError } from "../../../app/errors.js";
 import { AUTH_COOKIE_NAME, AUTH_SESSION_TTL_MS, createSessionCookieValue } from "../../../infra/auth/sessionCookie.js";
+import { createMessageSession } from "../agent-message.store.js";
 import { agentAttachmentTempDir } from "../attachments/agent-attachment-paths.js";
 import { registerAgentMessageQueueRoutes } from "./message-queue.routes.js";
 import { queueFixture, PNG, scope } from "./message-queue.testkit.js";
@@ -128,8 +132,8 @@ test("HTTP controlled image rejects a modified published file without exposing i
 
 test("HTTP Stop replays stable acceptance and current snapshot; removed recovery routes are absent", async t => {
   const f = await httpFixture(t);
-  const stop = () => f.app.inject({ method: "POST", url: `${base}/message-queue/stop`, payload: { workspaceId: "w1", operationId: "stop" } });
-  const first = await stop(); assert.equal(first.statusCode, 200, first.body);
+  const stop = (runtimeGeneration?: string) => f.app.inject({ method: "POST", url: `${base}/message-queue/stop`, payload: { workspaceId: "w1", operationId: "stop", runtimeGeneration } });
+  const first = await stop(f.runtimeInstanceId); assert.equal(first.statusCode, 200, first.body);
   assert.equal(Value.Check(AgentStopMessageQueueResponseSchema, first.json()), true);
   assert.equal(first.json().queue.stop.state, "quiescent", "no sent runtime targets, not inferred from DB terminal");
   await f.accept("after-stop"); await f.accept("after-stop-supplement");
@@ -138,6 +142,91 @@ test("HTTP Stop replays stable acceptance and current snapshot; removed recovery
   assert.equal(retry.json().queue.pendingCount, 1); for (const endpoint of ["resume", "abandon-unconfirmed"]) {
     assert.equal((await f.app.inject({ method: "POST", url: `${base}/message-queue/${endpoint}`, payload: {} })).statusCode, 404);
   }
+});
+
+test("only queue polling exposes the runtime generation and all JSON retains its strict legacy shape", async t => {
+  const f = await httpFixture(t);
+  const post = (endpoint: string, payload: Record<string, unknown>) => f.app.inject({ method: "POST", url: `${base}/${endpoint}`, payload: { workspaceId: "w1", ...payload } });
+  const snapshot = await f.app.inject({ url: `${base}/message-queue?workspaceId=w1` });
+  assert.equal(snapshot.statusCode, 200);
+  assert.ok(Value.Check(AgentMessageQueueSnapshotSchema, snapshot.json()));
+  assert.equal(snapshot.headers[AGENT_QUEUE_RUNTIME_GENERATION_HEADER], f.runtimeInstanceId);
+  const accept = (clientRequestId: string, targetRunId?: string) => post("receipts", { clientRequestId, targetRunId, text: "test" });
+  const first = await accept("first");
+  const runId = first.json().receipt.runId;
+  const cancel = await accept("cancel", runId);
+  const clear = await accept("clear", runId);
+  for (const response of [first, cancel, clear]) {
+    assert.equal(response.statusCode, 202, response.body);
+    assert.ok(Value.Check(AgentAcceptUserMessageResponseSchema, response.json()));
+    assert.equal(response.headers[AGENT_QUEUE_RUNTIME_GENERATION_HEADER], undefined);
+  }
+  for (const [response, schema] of [
+    [await f.app.inject({ url: `${base}/receipts/by-request?workspaceId=w1&clientRequestId=first` }), AgentReceiptResponseSchema],
+    [await post(`receipts/${cancel.json().receipt.id}/cancel`, {}), AgentReceiptResponseSchema],
+    [await post("message-queue/clear", { receiptIds: [clear.json().receipt.id] }), AgentClearMessageQueueResponseSchema],
+    [await post("message-queue/stop", { operationId: "compat", runtimeGeneration: f.runtimeInstanceId }), AgentStopMessageQueueResponseSchema],
+  ] as const) {
+    assert.equal(response.statusCode, 200, response.body);
+    assert.ok(Value.Check(schema, response.json()));
+    assert.equal(response.headers[AGENT_QUEUE_RUNTIME_GENERATION_HEADER], undefined);
+  }
+});
+
+test("old Stop cannot affect the replacement Run or queue; unfenced requests can only replay the exact recorded operation", async t => {
+  const f = await httpFixture(t);
+  const read = async () => {
+    const response = await f.app.inject({ url: `${base}/message-queue?workspaceId=w1` });
+    return { generation: response.headers[AGENT_QUEUE_RUNTIME_GENERATION_HEADER], queue: response.json() };
+  };
+  const stop = (operationId: string, runtimeGeneration?: string) => f.app.inject({
+    method: "POST", url: `${base}/message-queue/stop`, payload: { workspaceId: "w1", operationId, runtimeGeneration },
+  });
+  const before = await read();
+  assert.equal(before.generation, f.runtimeInstanceId);
+  const same = await stop("accepted-in-old-runtime", f.runtimeInstanceId);
+  assert.equal(same.statusCode, 200, same.body);
+  assert.deepEqual((await stop("accepted-in-old-runtime", f.runtimeInstanceId)).json().stopOperation, same.json().stopOperation);
+  assert.equal((await read()).generation, before.generation, "a Stop is not a runtime change");
+
+  const replacement = randomUUID();
+  f.runtimeStore.createInstance({ runtimeInstanceId: replacement, ownerApiInstanceId: randomUUID(), runtimeKind: "worker" });
+  f.runtimeStore.readyInstance(replacement, { pid: process.pid, spawnNonce: randomUUID(), spawnObservedAt: Date.now() });
+  const prev = await read();
+  f.runtime.ready(replacement);
+  const replaced = await read();
+  assert.equal(replaced.generation, replacement);
+  assert.equal(replaced.queue.queueVersion, prev.queue.queueVersion, "runtime identity is not a queue version field");
+  await f.accept("new-run");
+  const running = await f.currentRun();
+  assert.ok(running);
+  assert.equal((await f.accept("new-supplement")).receipt.status, "queued");
+  const currentQueue = (await read()).queue;
+  for (const [operationId, generation, code] of [
+    ["never-accepted-old-stop", f.runtimeInstanceId, "AGENT_RUNTIME_INSTANCE_MISMATCH"],
+    ["accepted-in-old-runtime", f.runtimeInstanceId, "AGENT_RUNTIME_INSTANCE_MISMATCH"],
+    ["never-accepted-legacy-stop", undefined, "AGENT_RUNTIME_GENERATION_REQUIRED"],
+  ] as const) {
+    const late = await stop(operationId, generation);
+    assert.equal(late.statusCode, 409, late.body);
+    assert.equal(late.json().code, code);
+  }
+  const replay = await stop("accepted-in-old-runtime");
+  assert.equal(replay.statusCode, 200, replay.body);
+  assert.deepEqual(replay.json(), { stopOperation: same.json().stopOperation, queue: currentQueue });
+  createMessageSession(f.db, { workspaceId: "w1", id: "s2", kind: "primary", title: "other scope", createdAt: 1 });
+  const differentScope = await f.app.inject({ method: "POST", url: "/api/agent/sessions/s2/message-queue/stop",
+    payload: { workspaceId: "w1", operationId: "accepted-in-old-runtime" } });
+  assert.equal(differentScope.statusCode, 409, differentScope.body);
+  assert.equal(differentScope.json().code, "AGENT_RUNTIME_GENERATION_REQUIRED");
+  f.db.prepare(`insert into agent_queue_operation(workspace_id,session_id,operation_id,kind,request_hash,result_json,created_at)
+    values ('w1','s1','different-kind','inject','fixture','{}',1)`).run();
+  const conflict = await stop("different-kind");
+  assert.equal(conflict.statusCode, 409, conflict.body);
+  assert.equal(conflict.json().code, "AGENT_STOP_OPERATION_CONFLICT");
+  assert.deepEqual(await f.currentRun(), running);
+  assert.deepEqual((await read()).queue, currentQueue);
+  assert.equal(f.db.prepare("select count(*) from agent_queue_operation where operation_id like 'never-accepted-%'").pluck().get(), 0);
 });
 
 test("queue routes retain the existing global authentication boundary", async t => {
@@ -199,7 +288,7 @@ for (const image of [false, true]) test(`HTTP legacy ${image ? "multipart image"
   });
   t.after(() => req.destroy());
   await captured;
-  f.service.stop(scope, "stream-stop");
+  f.service.stop(scope, "stream-stop", f.runtimeInstanceId);
   req.end(body.payload);
   const result = await response;
   assert.equal(result.status, 409, result.body);
@@ -231,7 +320,7 @@ test("HTTP clear is strict, scoped and independent from Stop; retries use only o
 test("HTTP explicit Stop generation rejects stale new sends but never enters the payload dedup fingerprint", async t => {
   const f = await httpFixture(t); const generation = f.store.snapshot(scope).stopGeneration;
   const original = await f.accept("fenced-dedup");
-  f.service.stop(scope, "generation-http");
+  f.service.stop(scope, "generation-http", f.runtimeInstanceId);
   const send = (clientRequestId: string) => f.app.inject({ method: "POST", url: `${base}/receipts`, payload: { workspaceId: "w1", clientRequestId, text: "hello", stopGeneration: generation } });
   const stale = await send("stale-generation"); assert.equal(stale.statusCode, 409);
   assert.equal(stale.json().code, "AGENT_QUEUE_STOP_GENERATION_CHANGED");

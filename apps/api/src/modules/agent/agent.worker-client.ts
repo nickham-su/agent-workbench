@@ -44,18 +44,19 @@ export class AgentWorkerClient implements AgentRuntimePort {
     private readonly params: {
       workerOrigin: string;
       workerSocketPath: string;
+      resolveWorkerSocketPath?: (expectedRuntimeInstanceId?: string) => string | null;
       internalToken: string;
       responseValidation?: "strict" | "warn";
       logger: FastifyBaseLogger;
     }
   ) {}
 
-  private async postBySocket(pathname: string, body: unknown, timeoutMs: number): Promise<WorkerResponse> {
+  private async postBySocket(socketPath: string, pathname: string, body: unknown, timeoutMs: number): Promise<WorkerResponse> {
     const payload = this.methodFor(pathname) === "GET" ? null : JSON.stringify(body);
     return await new Promise<WorkerResponse>((resolve, reject) => {
       const req = httpRequest(
         {
-          socketPath: this.params.workerSocketPath,
+          socketPath,
           path: pathname,
           method: this.methodFor(pathname),
           headers: {
@@ -94,10 +95,13 @@ export class AgentWorkerClient implements AgentRuntimePort {
     throw new Error(`unknown agent worker endpoint: ${pathname}`);
   }
 
-  private async post(pathname: string, body: unknown, timeoutMs = 3000): Promise<unknown> {
+  private async post(pathname: string, body: unknown, timeoutMs = 3000, expectedRuntimeInstanceId?: string): Promise<unknown> {
+    const socketPath = this.params.resolveWorkerSocketPath
+      ? this.params.resolveWorkerSocketPath(expectedRuntimeInstanceId) : this.params.workerSocketPath;
+    if (socketPath === null) throw new Error("AGENT_WORKER_ENDPOINT_UNAVAILABLE");
     let response: WorkerResponse;
-    if (this.params.workerSocketPath) {
-      response = await this.postBySocket(pathname, body, timeoutMs);
+    if (socketPath) {
+      response = await this.postBySocket(socketPath, pathname, body, timeoutMs);
     } else {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -136,8 +140,9 @@ export class AgentWorkerClient implements AgentRuntimePort {
     body: unknown;
     timeoutMs: number;
     responseSchema: TSchema;
+    expectedRuntimeInstanceId?: string;
   }) {
-    const response = await this.post(params.endpoint, params.body, params.timeoutMs);
+    const response = await this.post(params.endpoint, params.body, params.timeoutMs, params.expectedRuntimeInstanceId);
     if (Value.Check(params.responseSchema, response)) return response;
 
     const errors = [...Value.Errors(params.responseSchema, response)].map((error) => error.message).join("; ");
@@ -152,13 +157,13 @@ export class AgentWorkerClient implements AgentRuntimePort {
     throw validationError;
   }
 
-  async getRuntimeIdentity(): Promise<AgentWorkerRuntimeIdentityResponse> {
-    const response = await this.post(AgentWorkerEndpoints.runtimeIdentity.path, {}, 2500);
+  async getRuntimeIdentity(expectedRuntimeInstanceId?: string): Promise<AgentWorkerRuntimeIdentityResponse> {
+    const response = await this.post(AgentWorkerEndpoints.runtimeIdentity.path, {}, 2500, expectedRuntimeInstanceId);
     if (!Value.Check(AgentWorkerRuntimeIdentityResponseSchema,response)) throw new Error("AGENT_RUNTIME_IDENTITY_INVALID");
     return response;
   }
   async stopRunsAndWait(request: AgentWorkerStopRunsRequest): Promise<AgentWorkerStopRunsResponse> {
-    const response = await this.post(AgentWorkerEndpoints.stopRunsAndWait.path,request,request.timeoutMs+1000);
+    const response = await this.post(AgentWorkerEndpoints.stopRunsAndWait.path,request,request.timeoutMs+1000,request.runtimeInstanceId);
     // Safety proofs always use strict validation, even if ordinary legacy responses use warn mode.
     if (!Value.Check(AgentWorkerStopRunsResponseSchema,response)) throw new Error("AGENT_RUNTIME_STOP_RESPONSE_INVALID");
     return response;
@@ -171,6 +176,7 @@ export class AgentWorkerClient implements AgentRuntimePort {
         endpoint: AgentWorkerEndpoints.enqueueRun.path,
         body: payload,
         timeoutMs: 4000,
+        expectedRuntimeInstanceId: run.runtimeInstanceId,
         responseSchema: AgentWorkerEnqueueResponseSchema
       });
     } catch (err) {

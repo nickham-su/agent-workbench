@@ -24,7 +24,7 @@ export class AgentMessageQueueService {
   private readonly activeAccepts = new Set<Promise<void>>();
   constructor(readonly store: AgentMessageQueueStore, private readonly dependencies: {
     admissionInitiallyClosed?: boolean; dataDir: string; publications: AgentAttachmentPublicationService;
-    runtimeControl: Pick<AgentRuntimeControlService, "stopSession" | "reconcileStops">;
+    runtimeControl: Pick<AgentRuntimeControlService, "stopSession" | "reconcileStops" | "currentRuntimeInstanceId">;
     resolveProfile: QueueProfileResolver;
     activateOrdinarySend?: (input: QueueScope & { receiptId: string }) => { runId: string; inputText: string };
     handoffContinuation?: (run: QueueScope & { runId: string; inputText: string }) => Promise<void>;
@@ -92,7 +92,7 @@ export class AgentMessageQueueService {
         return existing;
       };
       const existing = checkExisting();
-      if (existing) return { receipt: toQueueReceipt(existing), deduplicated: true, queue: this.store.snapshot(scope) };
+      if (existing) return { receipt: toQueueReceipt(existing), deduplicated: true, queue: this.snapshot(scope) };
       this.store.assertNamespaceAvailable({ ...scope, clientRequestId: input.clientRequestId });
       const stopGeneration = input.stopGeneration ?? admittedStopGeneration ?? this.store.stopGeneration(scope);
       const assertSendGeneration = () => {
@@ -128,7 +128,7 @@ export class AgentMessageQueueService {
         if (!this.dependencies.handoffContinuation) throw new Error("Queue continuation handoff is not configured");
         await this.dependencies.handoffContinuation({ ...scope, ...activationState.continuation });
       }
-      return { ...accepted, queue: this.store.snapshot(scope) };
+      return { ...accepted, queue: this.snapshot(scope) };
     } finally {
       try {
         await Promise.all(images.map(image => removeAgentAttachmentTempFile({ dataDir: this.dependencies.dataDir, tempId: image.tempId }).catch(() => undefined)));
@@ -145,29 +145,35 @@ export class AgentMessageQueueService {
   }
 
   snapshot(scope: QueueScope) { return this.store.snapshot(scope); }
+  get currentRuntimeGeneration() { return this.dependencies.runtimeControl.currentRuntimeInstanceId; }
   byRequest(scope: QueueScope & { clientRequestId: string }): AgentReceiptResponse {
     return this.store.db.transaction(() => {
       this.store.assertScope(scope);
       const row = this.store.getByRequest(scope);
       if (!row) throw new HttpError(404, "Receipt not found");
-      return { receipt: toQueueReceipt(row), queue: this.store.snapshot(scope) };
+      return { receipt: toQueueReceipt(row), queue: this.snapshot(scope) };
     })();
   }
   detail(scope: QueueScope, receiptId: string) {
     return this.store.db.transaction(() => { this.store.assertScope(scope); return this.store.detail(scope, receiptId); })();
   }
   cancel(scope: QueueScope, receiptId: string): AgentReceiptResponse {
-    return this.store.db.transaction(() => ({ receipt: this.store.cancel(scope, receiptId), queue: this.store.snapshot(scope) })).immediate();
+    return this.store.db.transaction(() => ({ receipt: this.store.cancel(scope, receiptId), queue: this.snapshot(scope) })).immediate();
   }
   clear(scope: QueueScope, receiptIds: readonly string[]) {
     this.assertAccepting();
     return this.store.clear(scope, receiptIds);
   }
-  stop(scope: QueueScope, operationId: string): AgentStopMessageQueueResponse {
+  stop(scope: QueueScope, operationId: string, runtimeGeneration?: string): AgentStopMessageQueueResponse {
     this.assertAccepting(); this.store.assertScope(scope);
-    const stopped = this.dependencies.runtimeControl.stopSession({ workspaceId: scope.workspaceId, rootSessionId: scope.sessionId, operationId, clearQueued: true });
+    if (runtimeGeneration !== undefined && runtimeGeneration !== this.currentRuntimeGeneration)
+      throw new HttpError(409, "Stop belongs to a previous Agent runtime", "AGENT_RUNTIME_INSTANCE_MISMATCH");
+    const stopped = this.dependencies.runtimeControl.stopSession({
+      workspaceId: scope.workspaceId, rootSessionId: scope.sessionId, operationId, clearQueued: true,
+      replayOnly: runtimeGeneration === undefined,
+    });
     if (!stopped.replayed) void this.dependencies.runtimeControl.reconcileStops().catch(() => undefined);
-    return { stopOperation: { operationId: stopped.record.operationId, acceptedQueueVersion: stopped.record.acceptedQueueVersion, targetCount: stopped.record.targetCount }, queue: this.store.snapshot(scope) };
+    return { stopOperation: { operationId: stopped.record.operationId, acceptedQueueVersion: stopped.record.acceptedQueueVersion, targetCount: stopped.record.targetCount }, queue: this.snapshot(scope) };
   }
   retention() { return this.dependencies.publications.getRetention(); }
 

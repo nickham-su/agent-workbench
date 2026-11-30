@@ -15,7 +15,7 @@ import type { PublishedQueueImage } from "../attachments/agent-attachment-public
 import { AgentAttachmentPublicationStore } from "../attachments/agent-attachment-publication.store.js";
 import { workspaceDeletingFence } from "../lifecycle/workspace-deleting-fence.js";
 import { interactiveRunEnabled } from "./interactive-input-binding.store.js";
-import { assertSessionRuntimeUnblocked } from "../runtime-control/runtime-control.store.js";
+import { assertSessionRuntimeUnblocked, listSessionStopBarriers } from "../runtime-control/runtime-control.store.js";
 
 export type QueueScope = { workspaceId: string; sessionId: string };
 export type QueueReceiptRow = {
@@ -70,7 +70,7 @@ export class AgentMessageQueueStore {
       .all(scope.workspaceId, scope.sessionId, ...(runId ? [runId] : [])) as QueueReceiptRow[];
   }
 
-  /** DB terminal alone is not a runtime-exit proof. Retirement is owned by S3. */
+  /** DB terminal alone does not retire an admission. Runtime control owns retirement. */
   hasUndrainedExecution(scope: QueueScope) {
     return !!this.db.prepare(`select 1 from agent_run where workspace_id=? and session_id=? and execution_phase<>'terminal'
       union all select 1 from agent_run_runtime_admission where workspace_id=? and session_id=?
@@ -178,19 +178,16 @@ export class AgentMessageQueueStore {
       const control = this.db.prepare("select queue_version as queueVersion from agent_session_queue_control where session_id=?")
         .get(scope.sessionId) as { queueVersion: number } | undefined;
       const rows = this.listQueued(scope);
-      const barriers = this.db.prepare(`select b.operation_id as operationId,b.state,b.last_error_code as code,b.created_at as createdAt,
-          (select count(*) from agent_session_stop_target t where t.workspace_id=b.workspace_id and t.root_session_id=b.root_session_id
-            and t.operation_id=b.operation_id and t.state<>'quiescent') as unresolvedTargets
-        from agent_session_stop_barrier b where b.workspace_id=? and (b.root_session_id=? or exists(select 1 from agent_session_stop_target t
-          where t.workspace_id=b.workspace_id and t.root_session_id=b.root_session_id and t.operation_id=b.operation_id and t.target_session_id=?))
-        order by b.created_at,b.operation_id`).all(scope.workspaceId, scope.sessionId, scope.sessionId) as Array<{ operationId: string; state: string; code: AgentMessageQueueSnapshot["stop"]["code"]; createdAt: number; unresolvedTargets: number }>;
+      const barriers = listSessionStopBarriers(this.db, scope.workspaceId, scope.sessionId);
       const unresolved = barriers.filter(row => row.state !== "quiescent");
       const state: AgentMessageQueueSnapshot["stop"]["state"] = unresolved.some(row => row.state === "unknown") ? "unknown" : unresolved.length ? "pending" : barriers.length ? "quiescent" : "none";
       const selected = unresolved.find(row => row.state === state);
+      const code: AgentMessageQueueSnapshot["stop"]["code"] = state === "unknown"
+        ? selected?.code ?? "runtime_exit_unproven" : state === "pending" ? "stop_requested" : null;
       return { workspaceId: scope.workspaceId, sessionId: scope.sessionId, queueVersion: control?.queueVersion ?? 0,
         inputIdentity: this.fixedIdentity(scope), stopGeneration: this.stopGeneration(scope),
         pendingCount: rows.length, pendingBytes: rows.reduce((sum, row) => sum + row.payload_bytes, 0), pendingIdentity: rows[0] ? queueIdentity(rows[0]) : null,
-        stop: { state, unresolvedOperationCount: unresolved.length, unresolvedTargetCount: unresolved.reduce((sum, row) => sum + row.unresolvedTargets, 0), code: selected?.code ?? (state === "pending" ? "stop_requested" : null) },
+        stop: { state, unresolvedOperationCount: unresolved.length, unresolvedTargetCount: unresolved.reduce((sum, row) => sum + row.unresolvedTargets, 0), code },
         items: rows.map(row => ({ ...toQueueReceipt(row), status: "queued" as const, messageId: null, runId: null,
           textPreview: [...(row.text ?? "")].slice(0, 256).join(""), attachmentCount: row.attachment_count })) };
     })();

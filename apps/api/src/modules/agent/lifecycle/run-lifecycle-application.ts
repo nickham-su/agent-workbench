@@ -447,6 +447,7 @@ export class RunLifecycleApplication {
 
   async recoverRunsOnStartup(command: RecoverRunsOnStartupCommand) {
     for (const candidate of this.dependencies.persistence.listRecoverableRunCandidates()) {
+      if (command.runtime.ownsRunInCurrentRuntime?.(candidate.runId)) continue;
       if (workspaceDeletingFence.isDeleting(candidate.workspaceId)) {
         this.dependencies.logger.debug?.(
           { workspaceId: candidate.workspaceId, sessionId: candidate.sessionId, runId: candidate.runId },
@@ -461,6 +462,8 @@ export class RunLifecycleApplication {
       if (!this.dependencies.persistence.isRecoverableRunCandidate(candidate)) continue;
       try {
         await this.dependencies.runtimeHandoffCoordinator.runExclusive(candidate.sessionId, async () => {
+          // Recheck after waiting for the handoff and any possible Worker replacement.
+          if (command.runtime.ownsRunInCurrentRuntime?.(candidate.runId)) return;
           workspaceDeletingFence.assertWritable(candidate.workspaceId);
           const updatedAt = this.dependencies.clock.nowMs();
           if (candidate.executionPhase !== "terminal_intent_persisted") {

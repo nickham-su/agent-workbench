@@ -7,7 +7,7 @@ import {
   AgentMessageQueueEndpoints, AgentMessageQueueQuerySchema, AgentMessageQueueSnapshotSchema,
   AgentReceiptByRequestQuerySchema, AgentReceiptResponseSchema, AgentReceiptDetailResponseSchema,
   AgentCancelReceiptRequestSchema, AgentStopMessageQueueRequestSchema, AgentStopMessageQueueResponseSchema,
-  AgentAttachmentRetentionResponseSchema, AGENT_QUEUE_MAX_TEXT_BYTES,
+  AgentAttachmentRetentionResponseSchema, AGENT_QUEUE_MAX_TEXT_BYTES, AGENT_QUEUE_RUNTIME_GENERATION_HEADER,
   type AgentAcceptUserMessageRequest, type AgentMessageQueueQuery, type AgentReceiptByRequestQuery, type AgentStopMessageQueueRequest,
 } from "@agent-workbench/shared";
 import { HttpError } from "../../../app/errors.js";
@@ -44,8 +44,13 @@ export async function registerAgentMessageQueueRoutes(app: FastifyInstance, depe
     const input = await parseAgentMessageMultipart(req, dataDir, AgentAcceptUserMessageMultipartPayloadSchema, AGENT_QUEUE_MAX_TEXT_BYTES * 6 + 4096);
     return reply.code(202).send(await service.accept(sessionId, input, admittedGenerations.get(req)));
   });
-  app.get(AgentMessageQueueEndpoints.snapshot.path, schemas({ params: sessionParams, querystring: AgentMessageQueueQuerySchema, response: { 200: AgentMessageQueueSnapshotSchema } }), async req =>
-    service.snapshot({ ...(req.query as AgentMessageQueueQuery), sessionId: (req.params as { sessionId: string }).sessionId }));
+  app.get(AgentMessageQueueEndpoints.snapshot.path, schemas({ params: sessionParams, querystring: AgentMessageQueueQuerySchema, response: { 200: AgentMessageQueueSnapshotSchema } }), async (req, reply) => {
+    const snapshot = service.snapshot({ ...(req.query as AgentMessageQueueQuery), sessionId: (req.params as { sessionId: string }).sessionId });
+    const generation = service.currentRuntimeGeneration;
+    if (generation) reply.header(AGENT_QUEUE_RUNTIME_GENERATION_HEADER, generation);
+    reply.header("Cache-Control", "no-store");
+    return snapshot;
+  });
   app.get(AgentMessageQueueEndpoints.byRequest.path, schemas({ params: sessionParams, querystring: AgentReceiptByRequestQuerySchema, response: { 200: AgentReceiptResponseSchema } }), async req =>
     service.byRequest({ ...(req.query as AgentReceiptByRequestQuery), sessionId: (req.params as { sessionId: string }).sessionId }));
   app.get(AgentMessageQueueEndpoints.receipt.path, schemas({ params: receiptParams, querystring: AgentMessageQueueQuerySchema, response: { 200: AgentReceiptDetailResponseSchema } }), async req => {
@@ -69,8 +74,8 @@ export async function registerAgentMessageQueueRoutes(app: FastifyInstance, depe
   });
   app.post(AgentMessageQueueEndpoints.stop.path, schemas({ params: sessionParams, body: AgentStopMessageQueueRequestSchema, response: { 200: AgentStopMessageQueueResponseSchema } }), async req => {
     if (!Value.Check(AgentStopMessageQueueRequestSchema, req.body)) throw new HttpError(400, "Invalid queue stop");
-    const { workspaceId, operationId } = req.body as AgentStopMessageQueueRequest;
-    return service.stop({ workspaceId, sessionId: (req.params as { sessionId: string }).sessionId }, operationId);
+    const { workspaceId, operationId, runtimeGeneration } = req.body as AgentStopMessageQueueRequest;
+    return service.stop({ workspaceId, sessionId: (req.params as { sessionId: string }).sessionId }, operationId, runtimeGeneration);
   });
   app.get(AgentMessageQueueEndpoints.retention.path, schemas({ querystring: Type.Object({}, { additionalProperties: false }), response: { 200: AgentAttachmentRetentionResponseSchema } }), async () => service.retention());
 }

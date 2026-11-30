@@ -105,7 +105,7 @@ type AcceptResult = { receipt: Receipt; deduplicated: boolean; queue: QueueSnaps
 - Stop先成功，携带此前版本的resume/abandon必须409；同一Stop operationId重试只重放原结果及当前queue，不再修改控制或取消用户后来恢复的新Run。
 - Stop/inject/finish的fence与终态唯一性保持，完整交错按D-STOP验收；不能把安全优先误写成覆写已提交正常终态。
 
-200返回`{ stopOperation: { operationId, acceptedQueueVersion, targetCount }, queue: QueueSnapshot }`。stopOperation是持久稳定“已记录停止操作”结果，不含runtimeStopped=true；queue是响应时可信当前快照，可能pending/unknown，只有已持久匹配证据才可quiescent。无目标也持久operation与原子关闭证明。相同ID重试不唤醒或重新执行取消，只返回原stopOperation和当前queue；后台独立重试原精确目标。新Stop独立记录，同root复制旧未解除目标并合并当前cascade；任何旧确认不得清新记录。
+200返回`{ stopOperation: { operationId, acceptedQueueVersion, targetCount }, queue: QueueSnapshot }`。stopOperation是持久稳定“已记录停止操作”结果，不含runtimeStopped=true；queue是响应时可信当前快照，可能pending/unknown，队列的 `quiescent` 仅代表没有仍阻塞会话的目标，不证明重启退役实例已物理退出。无目标也持久operation与原子关闭证明。同代相同ID重试不唤醒或重新执行取消，只返回原stopOperation和当前queue；后台独立重试原精确目标。新 Stop 独立记录，合并当前 cascade 和仍阻塞会话的旧目标；不复制重启已逻辑退役的旧目标，任何旧确认不得清新记录。
 
 ### Resume（兼容保留，无Web独立入口）
 
@@ -181,6 +181,7 @@ type StopRunsResponse = {
 
 - 对root／target Session所有会创建或变更运行／历史的入口应用同一持久围栏；新resume/abandon按“访问／删除围栏→已成功操作重放→版本CAS→停止屏障→原有Run／集合／工具校验”执行。旧强制入口即使DB idle也409，不用版本字段绕过；纯读、queued取消和Stop允许，匹配的终态／屏障收敛除外；停止期间新queued受理拒绝。
 - 可用现有queue GET持续查询停止状态，不增加在线force-clear接口；UI显示“停止确认中／停止状态未知”，提供重新查询／等待及安全诊断，禁继续／放弃／历史修改。N不包含停止目标数；屏障解除仍paused，工具unknown/lease独立，不能显示“所有工具均停止”。
+- 只有队列 GET 响应头 `X-AWB-Agent-Runtime-Generation` 提供运行实例身份；所有 JSON 保持旧形状，代次独立于 `queueVersion` 和 `stopGeneration`。新版 Web 把轮询拿到的代次放进 Stop 请求的 `runtimeGeneration`，同代未知时只重试原 ID 和代次。旧代次返回 `409 AGENT_RUNTIME_INSTANCE_MISMATCH`；无代次只允许重放同一工作区、会话和操作 ID 已落盘的 Stop，保留操作冲突检查。没有匹配操作时返回 `409 AGENT_RUNTIME_GENERATION_REQUIRED`，请刷新页面后再停止。两种拒绝均不产生新 Stop、不清空队列。
 - 取消协调器负责首次和后续精确请求；公开旧Stop重试只重放。timeout/连接失败诊断要可见，且不能把响应时当前stop状态写进历史stopOperation稳定结果。
 
 ## 内部准备／注入

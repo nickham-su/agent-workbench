@@ -159,10 +159,10 @@
 | 屏障解除并显式resume新Run→旧精确cancel迟到／重复 | 只命中旧固定runId/tombstone，不abort新controller、不移除新queued、不重选Session当前Run |
 | 旧实例A请求投到新实例B／旧A确认晚于新Stop | B零取消并返回实例冲突；A证据仅匹配原barrier，不清新Stop |
 | Manager握有精确ChildProcess真实exit | 先持久UUID+进程身份退出凭证，才确认该实例目标；工具unknown/lease不变 |
-| API恢复旧未retired admission但此前无Stop | 补建一次持久恢复Stop／固定目标，重试不重复建；未知阻止resume，不只标DB failed |
-| API重启，旧exit未落盘，新Worker ready／PID不存在 | 保持unknown与暂停；不得凭新generation/健康/analytics推断退出，其他无屏障Session不被全局阻断 |
+| API恢复旧未retired admission但此前无Stop | 旧 Run 逻辑收尾并保留独立退役证据；保留物理目标，不从 DB 终态推断退出 |
+| API重启，旧exit未落盘，新Worker ready／PID不存在 | 旧目标保留物理 unknown，不能凭新代次／健康／analytics 推断退出；原会话可显式创建新 Run，工作区删除继续受物理屏障保护 |
 | 同实例可重新握手／离线排他维护 | 仅原UUID精确重试可收敛；严格校验原身份形状与值、维护ID／观察者／排他核验和时间；离线真实退出凭证后逐barrier解除，无在线强制忽略，不凭PID消失 |
-| fallback回显阻塞在finally，DB已terminal | 同持久屏障pending，按runId清本地queue；finally后精确确认；新API UUID不清旧unknown |
+| fallback回显阻塞在finally，DB已terminal | 同持久屏障pending，按runId清本地queue；finally后精确确认；新 API 逻辑退役旧实例，但不清旧物理 unknown |
 | Git processStopConfirmed=false而Runner finally已结束 | 可确认Runner quiescent，但Git未知／lease／Workspace删除保护原样保留；不解锁、不标工具停止成功 |
 | bash逃逸进程／remote-plugin不支持abort | 不声称回滚或全部进程退出；受跟踪Runner还没finally就不解屏障 |
 | 无Run／已paused新Stop及公开旧Stop重试 | 新操作仍记barrier并增版本；旧重试只返回稳定受理结果及当前快照，不能假称runtimeStopped |
@@ -214,7 +214,7 @@
 | 文件发布成功，DB回滚／未提交 | 无receipt；独立reservation保留，可能发布则retained计额，不自动unlink |
 | 受理提交成功，202丢失 | 一个queued receipt；查询／同ID重试返回原记录 |
 | 激活事务提交前 | receipt仍queued，无半个Run／半条user |
-| 激活提交后、Worker enqueue前 | 唯一Run及admission；物理发送前必须已绑定，关闭CAS或精确tombstone覆盖旧enqueue；重启无退出证据则unknown阻塞 |
+| 激活提交后、Worker enqueue前 | 唯一Run及admission；物理发送前必须已绑定，关闭CAS或精确tombstone覆盖旧enqueue；重启不重放发送；无物理退出证据时保留物理屏障 |
 | Worker enqueue成功但回包丢失 | 不生成第二Run；现有未知受理对账仍有效 |
 | inject事务提交前 | 全批保持queued，正式head无部分前缀写入 |
 | inject提交后、回包丢失 | 全批injected；同operation重试不重复；崩溃恢复不自动重放工具 |

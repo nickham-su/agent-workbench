@@ -284,7 +284,7 @@ test("ordinary input history can be compacted without an input-state retained bo
 });
 
 test("pending or unknown runtime Stop evidence still blocks a new ordinary send", async t => {
-  const f = await fixture(t); f.service.stop(scope, "stop-before-send"); await f.runtime.reconcileStops();
+  const f = await fixture(t); f.service.stop(scope, "stop-before-send", f.runtimeInstanceId); await f.runtime.reconcileStops();
   assert.notEqual(f.store.snapshot(scope).stop.state, "quiescent");
   await assert.rejects(f.accept("blocked-send"), errorIs(409));
   assert.equal(f.enqueued.length, 1); assert.equal(f.store.get(scope, f.first.receipt.id).status, "injected");
@@ -306,11 +306,11 @@ for (const first of ["inject", "stop"] as const) test(`inject and Stop preserve 
   const request = { ...f.run, operationId: "inject-stop-race", expectedHeadMessageId: prepared.context.headMessageId,
     expectedRevision: prepared.context.sessionRevision, receiptIds: [queued.receipt.id], preparationSnapshotHash: prepared.preparationSnapshotHash, estimatorVersion: prepared.estimatorVersion };
   if (first === "inject") {
-    const injected = f.inputs.inject(request); f.service.stop(scope, "stop-after-inject");
+    const injected = f.inputs.inject(request); f.service.stop(scope, "stop-after-inject", f.runtimeInstanceId);
     assert.deepEqual(f.inputs.inject(request), { ...injected, queue: f.store.snapshot(scope) });
     assert.equal(f.store.get(scope, queued.receipt.id).status, "injected"); assert.equal(f.store.get(scope, queued.receipt.id).status, "injected");
   } else {
-    f.service.stop(scope, "stop-before-inject"); assert.throws(() => f.inputs.inject(request), errorIs(409));
+    f.service.stop(scope, "stop-before-inject", f.runtimeInstanceId); assert.throws(() => f.inputs.inject(request), errorIs(409));
     assert.equal(f.store.get(scope, queued.receipt.id).status, "cancelled"); assert.equal(f.store.snapshot(scope).pendingCount, 0);
   }
   });

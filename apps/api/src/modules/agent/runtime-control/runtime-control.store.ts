@@ -71,11 +71,34 @@ export function listCurrentRunScopesForStop(db: Db, workspaceId: string, rootSes
     }
     return runs;
 }
+// Restart retirement releases session admission, not the physical Stop targets.
+// A later real exit can still prove those targets stopped for Workspace deletion.
+const SESSION_BLOCKING_TARGET = `t.state<>'quiescent' and not exists (
+    select 1 from agent_runtime_restart_retirement rr where rr.runtime_instance_id=t.runtime_instance_id)`;
+
 function findSessionRuntimeBlock(db: Db, workspaceId: string, sessionId: string) {
-    return db.prepare(`select state from agent_session_stop_barrier where workspace_id=? and root_session_id=? and state<>'quiescent'
-    union all select state from agent_session_stop_target where workspace_id=? and target_session_id=? and state<>'quiescent' limit 1`).get(workspaceId, sessionId, workspaceId, sessionId) as {
+    return db.prepare(`select t.state from agent_session_stop_target t
+      where t.workspace_id=? and (t.root_session_id=? or t.target_session_id=?) and ${SESSION_BLOCKING_TARGET}
+      order by t.state='unknown' desc limit 1`).get(workspaceId, sessionId, sessionId) as {
         state: string;
     } | undefined;
+}
+
+export function listSessionStopBarriers(db: Db, workspaceId: string, sessionId: string) {
+    return db.prepare(`select b.operation_id as operationId,
+        case when count(case when ${SESSION_BLOCKING_TARGET} and t.state='unknown' then 1 end)>0 then 'unknown'
+             when count(case when ${SESSION_BLOCKING_TARGET} then 1 end)>0 then 'pending' else 'quiescent' end as state,
+        b.last_error_code as code, count(case when ${SESSION_BLOCKING_TARGET} then 1 end) as unresolvedTargets
+      from agent_session_stop_barrier b left join agent_session_stop_target t
+        on t.workspace_id=b.workspace_id and t.root_session_id=b.root_session_id and t.operation_id=b.operation_id
+      where b.workspace_id=? and (b.root_session_id=? or exists(select 1 from agent_session_stop_target scoped
+        where scoped.workspace_id=b.workspace_id and scoped.root_session_id=b.root_session_id
+          and scoped.operation_id=b.operation_id and scoped.target_session_id=?))
+      group by b.workspace_id,b.root_session_id,b.operation_id order by b.created_at,b.operation_id`)
+        .all(workspaceId, sessionId, sessionId) as Array<{
+            operationId: string; state: "pending" | "unknown" | "quiescent";
+            code: "runtime_exit_unproven" | null; unresolvedTargets: number;
+        }>;
 }
 export function isSessionRuntimeBlocked(db: Db, workspaceId: string, sessionId: string) {
     return findSessionRuntimeBlock(db, workspaceId, sessionId) != null;
@@ -183,7 +206,7 @@ export class AgentRuntimeControlStore {
             workspaceDeletingFence.assertWritable(input.workspaceId);
             assertSessionRuntimeUnblocked(this.db, input.workspaceId, input.sessionId);
             const instance = this.getInstance(runtimeInstanceId);
-            if (instance?.state !== "ready")
+            if (instance?.state !== "ready" || this.db.prepare("select 1 from agent_runtime_restart_retirement where runtime_instance_id=?").get(runtimeInstanceId))
                 throw new HttpError(503, "Runtime is not ready", "AGENT_RUNTIME_INSTANCE_MISMATCH");
             const run = this.db.prepare(`select status,execution_phase as phase,parent_run_id as parentRunId from agent_run where workspace_id=? and session_id=? and run_id=?`).get(input.workspaceId, input.sessionId, input.runId) as {
                 status: string;
@@ -234,6 +257,14 @@ export class AgentRuntimeControlStore {
             id: string | null;
         } | undefined)?.id ?? null;
     }
+    belongsToRuntime(runId: string, runtimeInstanceId: string) {
+        return !!this.db.prepare(`with recursive ancestors(run_id,workspace_id,parent_run_id) as (
+            select run_id,workspace_id,parent_run_id from agent_run where run_id=?
+            union select r.run_id,r.workspace_id,r.parent_run_id from agent_run r join ancestors p
+              on r.run_id=p.parent_run_id and r.workspace_id=p.workspace_id
+          ) select 1 from ancestors p join agent_run_runtime_admission a on a.run_id=p.run_id
+            where a.runtime_instance_id=? limit 1`).get(runId, runtimeInstanceId);
+    }
     retireAdmission(input: RunScope & {
         runtimeInstanceId: string;
     }) {
@@ -264,6 +295,8 @@ export class AgentRuntimeControlStore {
         operationId: string;
         reason?: "user_stop" | "recovery_required";
         clearQueued?: boolean;
+        replayOnly?: boolean;
+        replacementRuntimeInstanceId?: string;
     }, settle: (runIds: string[]) => T, selectCurrentRuns?: () => RunScope[]): {
         record: RuntimeStopRecord;
         result?: T;
@@ -281,6 +314,10 @@ export class AgentRuntimeControlStore {
                     throw new HttpError(409, "Stop operation conflicts", "AGENT_STOP_OPERATION_CONFLICT");
                 return { record: JSON.parse(existing.resultJson) as RuntimeStopRecord, replayed: true };
             }
+            // Legacy Web can recover a persisted acknowledgement, never select
+            // current targets without an explicit runtime generation.
+            if (input.replayOnly)
+                throw new HttpError(409, "Refresh the page before requesting a new Stop", "AGENT_RUNTIME_GENERATION_REQUIRED");
             const root = this.db.prepare(`select id from agent_session where workspace_id=? and id=?`).get(input.workspaceId, input.rootSessionId);
             if (!root)
                 throw new HttpError(404, "Session not found");
@@ -301,10 +338,21 @@ export class AgentRuntimeControlStore {
         where a.runtime_instance_id is not null and a.state<>'retired'`).all(input.workspaceId, input.rootSessionId, input.workspaceId) as RunScope[];
             for (const run of oldExecutions)
                 selected.set(run.runId, run);
-            const previous = this.db.prepare(`select target_session_id as sessionId,run_id as runId,runtime_instance_id as runtimeInstanceId from agent_session_stop_target where workspace_id=? and root_session_id=? and state<>'quiescent'`).all(input.workspaceId, input.rootSessionId) as RuntimeStopTarget[];
+            // Keep older physical barriers intact, but do not copy a logically
+            // retired predecessor into each new Stop.
+            const prior = this.db.prepare(`select t.target_session_id as sessionId,t.run_id as runId,t.runtime_instance_id as runtimeInstanceId
+              from agent_session_stop_target t where t.workspace_id=? and t.root_session_id=? and ${SESSION_BLOCKING_TARGET}`)
+                .all(input.workspaceId, input.rootSessionId) as RuntimeStopTarget[];
+            const replacementId = input.replacementRuntimeInstanceId;
+            const previous = replacementId ? prior.filter(target => target.runtimeInstanceId !== replacementId) : prior;
             for (const target of previous)
                 selected.set(target.runId, { workspaceId: input.workspaceId, sessionId: target.sessionId, runId: target.runId });
-            const targets = new Map<string, RuntimeStopTarget>(previous.map((target) => [target.runId, target]));
+            if (replacementId) {
+                for (const runId of selected.keys()) {
+                    if (this.belongsToRuntime(runId, replacementId)) selected.delete(runId);
+                }
+            }
+            const targets = new Map<string, RuntimeStopTarget>(previous.filter(target => selected.has(target.runId)).map(target => [target.runId, target]));
             const notAdmittedRuns: Array<{
                 sessionId: string;
                 runId: string;
@@ -353,11 +401,23 @@ export class AgentRuntimeControlStore {
         const cursor = after ? "and (o.workspace_id,o.session_id,o.operation_id) > (?,?,?)" : "";
         return (this.db.prepare(`select o.result_json as json from agent_queue_operation o
       join agent_session_stop_barrier b on b.workspace_id=o.workspace_id and b.root_session_id=o.session_id and b.operation_id=o.operation_id
-      where b.state<>'quiescent' ${cursor} order by o.workspace_id,o.session_id,o.operation_id limit 32`)
+      where b.state<>'quiescent' and exists(select 1 from agent_session_stop_target t
+        where t.workspace_id=b.workspace_id and t.root_session_id=b.root_session_id and t.operation_id=b.operation_id
+          and ${SESSION_BLOCKING_TARGET}) ${cursor} order by o.workspace_id,o.session_id,o.operation_id limit 32`)
             .all(...(after ? [after.workspaceId, after.rootSessionId, after.operationId] : [])) as {
             json: string;
         }[])
             .map(row => JSON.parse(row.json) as RuntimeStopRecord);
+    }
+    hasStopGroupToReconcile(record: RuntimeStopRecord, runtimeInstanceId: string) {
+        return !!this.db.prepare(`select 1 from agent_session_stop_target t where t.workspace_id=? and t.root_session_id=?
+          and t.operation_id=? and t.runtime_instance_id=? and ${SESSION_BLOCKING_TARGET} limit 1`)
+            .get(record.workspaceId, record.rootSessionId, record.operationId, runtimeInstanceId);
+    }
+    hasUnreachablePhysicalStop(sessionId: string, currentRuntimeInstanceId: string) {
+        return !!this.db.prepare(`select 1 from agent_session_stop_target t join agent_runtime_instance i using(runtime_instance_id)
+          where (t.root_session_id=? or t.target_session_id=?) and t.state<>'quiescent' and i.state<>'exited'
+            and i.runtime_instance_id<>? limit 1`).get(sessionId, sessionId, currentRuntimeInstanceId);
     }
     markInstanceUnknown(runtimeInstanceId: string) {
         this.db.transaction(() => {
@@ -438,13 +498,17 @@ export class AgentRuntimeControlStore {
             for (const sessionId of new Set([record.rootSessionId, ...record.targets.map(target => target.sessionId)]))
                 this.db.prepare(`update agent_session_queue_control set queue_version=queue_version+1,updated_at=? where workspace_id=? and session_id=?`).run(this.now(), record.workspaceId, sessionId);
         }
-        if (state === "quiescent") {
+        // A physically unresolved, restart-retired target must not prevent an
+        // independently proven current Run from retiring its own admission.
+        if (state === "quiescent" || !this.db.prepare(`select 1 from agent_session_stop_target t
+              where t.workspace_id=? and t.root_session_id=? and t.operation_id=? and ${SESSION_BLOCKING_TARGET} limit 1`)
+            .get(record.workspaceId, record.rootSessionId, record.operationId)) {
             for (const target of record.targets)
-                this.db.prepare(`update agent_run_runtime_admission set state='retired',updated_at=? where run_id=? and runtime_instance_id=? and not exists(select 1 from agent_session_stop_target where run_id=? and state<>'quiescent')`).run(this.now(), target.runId, target.runtimeInstanceId, target.runId);
+                this.db.prepare(`update agent_run_runtime_admission set state='retired',updated_at=? where run_id=? and runtime_instance_id=? and state<>'retired' and not exists(select 1 from agent_session_stop_target where run_id=? and state<>'quiescent')`).run(this.now(), target.runId, target.runtimeInstanceId, target.runId);
         }
     }
     /** Legacy pre-v26 running records have no proof of never having been sent. Give them a durable unknown incarnation. */
-    recoverUnretired<T>(settle: (workspaceId: string, runIds: string[]) => T, afterCommit?: (result: T) => void) {
+    recoverUnretired<T>(settle: (workspaceId: string, runIds: string[]) => T, afterCommit?: (result: T) => void, replacementRuntimeInstanceId?: string) {
         const legacy = this.db.prepare(`select workspace_id as workspaceId,session_id as sessionId,run_id as runId from agent_run r where execution_phase<>'terminal' and not exists(select 1 from agent_run_runtime_admission a where a.run_id=r.run_id)`).all() as RunScope[];
         for (const run of legacy)
             this.db.transaction(() => {
@@ -458,9 +522,12 @@ export class AgentRuntimeControlStore {
             sessionId: string;
         }[];
         for (const candidate of candidates) {
-            const uncovered = this.db.prepare(`select 1 from agent_run_runtime_admission a where a.workspace_id=? and a.session_id=? and a.state<>'retired' and not exists(select 1 from agent_session_stop_target t where t.run_id=a.run_id and t.state<>'quiescent') limit 1`).get(candidate.workspaceId, candidate.sessionId);
-            if (uncovered) {
-                const stopped = this.stop({ ...candidate, rootSessionId: candidate.sessionId, operationId: randomUUID(), reason: "recovery_required" }, runIds => settle(candidate.workspaceId, runIds));
+            const uncovered = this.db.prepare(`select a.run_id as runId from agent_run_runtime_admission a
+              where a.workspace_id=? and a.session_id=? and a.state<>'retired'
+                and not exists(select 1 from agent_session_stop_target t where t.run_id=a.run_id and t.state<>'quiescent')`)
+                .all(candidate.workspaceId, candidate.sessionId) as Array<{ runId: string }>;
+            if (uncovered.some(({ runId }) => !replacementRuntimeInstanceId || !this.belongsToRuntime(runId, replacementRuntimeInstanceId))) {
+                const stopped = this.stop({ ...candidate, rootSessionId: candidate.sessionId, operationId: randomUUID(), reason: "recovery_required", replacementRuntimeInstanceId }, runIds => settle(candidate.workspaceId, runIds));
                 // Each Stop has committed independently. Publish now, before a
                 // later candidate can fail, never from the settle transaction.
                 if (!stopped.replayed) afterCommit?.(stopped.result as T);
@@ -470,5 +537,49 @@ export class AgentRuntimeControlStore {
             id: string;
         }[])
             this.confirmExitedInstance(instance.id);
+        if (replacementRuntimeInstanceId)
+            this.retireReplacedInstances(replacementRuntimeInstanceId, settle, afterCommit);
+    }
+
+    private retireReplacedInstances<T>(replacementId: string, settle: (workspaceId: string, runIds: string[]) => T, afterCommit?: (result: T) => void) {
+        const replaced = this.db.prepare(`select i.runtime_instance_id as instanceId from agent_runtime_instance i
+          where i.runtime_instance_id<>? and i.state<>'exited'
+            and not exists(select 1 from agent_runtime_restart_retirement rr where rr.runtime_instance_id=i.runtime_instance_id)
+            and (exists(select 1 from agent_session_stop_target t where t.runtime_instance_id=i.runtime_instance_id and t.state<>'quiescent')
+              or exists(select 1 from agent_run_runtime_admission a where a.runtime_instance_id=i.runtime_instance_id and a.state<>'retired'))`)
+            .all(replacementId) as Array<{ instanceId: string }>;
+        for (const { instanceId } of replaced) {
+            const settled = this.db.transaction(() => {
+                const byWorkspace = new Map<string, string[]>();
+                const admissions = this.db.prepare(`select workspace_id as workspaceId,run_id as runId
+                    from agent_run_runtime_admission where runtime_instance_id=? and state<>'retired'`)
+                    .all(instanceId) as Array<Pick<RunScope, "workspaceId" | "runId">>;
+                for (const { workspaceId, runId } of admissions) {
+                    const runs = byWorkspace.get(workspaceId) ?? [];
+                    runs.push(runId);
+                    byWorkspace.set(workspaceId, runs);
+                }
+                const results = [...byWorkspace].map(([workspaceId, runIds]) => settle(workspaceId, runIds));
+                this.db.prepare(`insert into agent_runtime_restart_retirement(runtime_instance_id,replacement_runtime_instance_id,retired_at)
+                  values(?,?,?)`).run(instanceId, replacementId, this.now());
+                this.db.prepare(`update agent_run_runtime_admission set state='retired',updated_at=?
+                  where runtime_instance_id=? and state<>'retired'`).run(this.now(), instanceId);
+                // A mixed Stop may already have confirmed the replacement's targets.
+                // Recompute admission retirement without changing its exact target set.
+                const stops = this.db.prepare(`select distinct workspace_id as workspaceId,root_session_id as rootSessionId,
+                    operation_id as operationId from agent_session_stop_target
+                    where runtime_instance_id=? and state<>'quiescent'`).all(instanceId) as RuntimeStopRecord[];
+                for (const stop of stops) this.aggregate(this.persistedStop(stop));
+                const affected = this.db.prepare(`with stops as (
+                    select distinct workspace_id,root_session_id,operation_id from agent_session_stop_target
+                      where runtime_instance_id=? and state<>'quiescent'
+                  ) select workspace_id as workspaceId,root_session_id as sessionId from stops
+                  union select t.workspace_id,t.target_session_id from stops s join agent_session_stop_target t
+                    using(workspace_id,root_session_id,operation_id)`).all(instanceId) as Array<Omit<RunScope, "runId">>;
+                for (const { workspaceId, sessionId } of affected) this.touchControl(workspaceId, sessionId);
+                return results;
+            })();
+            for (const result of settled) afterCommit?.(result);
+        }
     }
 }

@@ -54,6 +54,8 @@ export const AgentQueueStopSnapshotSchema = Type.Object({
   code: Type.Union([AgentQueueStopDiagnosticCodeSchema, Type.Null()])
 }, strict);
 export type AgentQueueStopSnapshot = Static<typeof AgentQueueStopSnapshotSchema>;
+/** GET /message-queue response header. JSON stays strict and source-compatible. */
+export const AGENT_QUEUE_RUNTIME_GENERATION_HEADER = "x-awb-agent-runtime-generation";
 export const AgentMessageQueueSnapshotSchema = Type.Object({
   workspaceId: AgentQueueIdSchema, sessionId: AgentQueueIdSchema, queueVersion: AgentQueueVersionSchema,
   stopGeneration: AgentQueueHashSchema,
@@ -120,7 +122,9 @@ export const AgentClearMessageQueueResponseSchema = Type.Object({
   cancelledCount: Type.Integer({ minimum: 0, maximum: AGENT_QUEUE_MAX_PENDING_COUNT }), queue: AgentMessageQueueSnapshotSchema
 }, strict);
 export type AgentClearMessageQueueResponse = Static<typeof AgentClearMessageQueueResponseSchema>;
-export const AgentStopMessageQueueRequestSchema = Type.Object({ workspaceId: AgentQueueIdSchema, operationId: AgentQueueIdSchema }, strict);
+export const AgentStopMessageQueueRequestSchema = Type.Object({
+  workspaceId: AgentQueueIdSchema, operationId: AgentQueueIdSchema, runtimeGeneration: Type.Optional(AgentQueueIdSchema)
+}, strict);
 export type AgentStopMessageQueueRequest = Static<typeof AgentStopMessageQueueRequestSchema>;
 export const AgentStopMessageQueueResponseSchema = Type.Object({
   stopOperation: Type.Object({ operationId: AgentQueueIdSchema, acceptedQueueVersion: AgentQueueVersionSchema, targetCount: AgentQueueVersionSchema }, strict),
@@ -149,7 +153,7 @@ export const AgentMessageQueueEndpoints = {
 export const AgentQueueErrorCodeSchema = literals([
   "AGENT_QUEUE_AGENT_CONFLICT", "AGENT_REQUEST_PAYLOAD_CONFLICT", "AGENT_REQUEST_ID_NAMESPACE_CONFLICT",
   "AGENT_RECEIPT_ALREADY_INJECTED", "AGENT_QUEUE_VERSION_CONFLICT",
-  "AGENT_SESSION_STOP_PENDING", "AGENT_SESSION_STOP_UNKNOWN", "AGENT_RUNTIME_INSTANCE_MISMATCH",
+  "AGENT_SESSION_STOP_PENDING", "AGENT_SESSION_STOP_UNKNOWN", "AGENT_RUNTIME_INSTANCE_MISMATCH", "AGENT_RUNTIME_GENERATION_REQUIRED",
   "AGENT_STOP_OPERATION_CONFLICT", "AGENT_QUEUE_RUN_DRAINING", "AGENT_QUEUE_RUN_ACTIVE",
   "AGENT_ATTACHMENT_PUBLICATION_UNCERTAIN",
   "AGENT_QUEUE_STOP_GENERATION_CHANGED", "AGENT_QUEUE_EXECUTION_NOT_DRAINED", "AGENT_QUEUE_TOOL_STATE_UNSAFE",

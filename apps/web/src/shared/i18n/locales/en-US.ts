@@ -417,6 +417,7 @@ export default {
       queueCleared: "Cleared {count} waiting messages",
       queueStateLoading: "Loading message state. Please send again once it has loaded.",
       queuePendingCount: "{count} messages waiting to be processed",
+      queueStopStateLoading: "Waiting for runtime information. Please try stopping again shortly.",
       queueStopPending: "Confirming stop and waiting for the current execution to exit. Sending is temporarily blocked.",
       queueStopUnknown: "Stop status is unknown. Check the runtime connection and retry the original stop. If unresolved, stop the service for offline exclusive maintenance; do not force execution to resume.",
       queueSubmissionUnknown: "Receipt is unconfirmed. The original submission and images are retained. Look it up or retry the same request; do not send a duplicate.",

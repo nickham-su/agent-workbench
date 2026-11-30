@@ -87,9 +87,9 @@
 - Worker／fallback先安装实例生命周期内保留的runId tombstone，再精确取消并等待root/nested finally；不按Session重选controller，不清同Session后来Run。新Worker UUID不匹配旧请求时零取消。
 - pending表示目标尚未退出，unknown表示无法确认；仅本屏障、原实例和固定targets匹配的quiescent，或可信原实例真实exit证据可解除。DB terminal、取消受理、health、新ready或PID不存在均非证明。
 - 屏障期间root及目标Session的resume/abandon、自动推进及所有运行／历史修改旧入口拒绝；允许只读、取消queued、Stop及严格匹配的收敛；新收件在停止屏障期间拒绝。具体入口清单和删除保护见03，不是只禁Web按钮。
-- 每个新Stop独立记录并复制旧未解除目标，目标固定不事后扩大；所有相关记录均解除才不再阻塞。旧确认只更新旧记录，解除不自动active；仍需正常发送（或兼容新版本resume），不后台自动恢复。
+- 每个新 Stop 独立记录并复制仍阻塞会话的旧目标，不复制重启已逻辑退役的目标。既有目标固定不事后扩大；所有仍阻塞会话的目标解除后才恢复准入。旧确认只更新旧记录，解除不自动active；仍需正常发送（或兼容新版本resume），不后台自动恢复。
 - 公开旧Stop重试仅重放受理结果与当前快照；后台可有界重试同operationId+实例+targets以收敛首次未知，两者不混为“旧重试又停止当前Run”。
-- API重启丢失原实例退出证据保持unknown暂停；可诊断／等待／查询，仅离线排他维护按03可信退出核验留证，不提供在线force-resume，也不重启整个Worker处理单Session Stop。
+- API重启或受管Worker替换时，旧Run只做逻辑收尾，原会话允许显式发送新消息；退出证据缺失不再挡住排查，但仍保护要求物理退出证据的工作区删除。同一实例的Stop规则不变，不提供在线force-resume，也不重启整个Worker处理单Session Stop。
 - 保证只到受跟踪Runner退出及旧取消不伤新Run。Git processStopConfirmed=false的unknown/lease、Workspace删除保护、逃逸进程及远端副作用不因屏障解除而清除；MCP未返回且Runner仍running仍pending。
 
 ## D-RECOVER：发送承接恢复，不重插user

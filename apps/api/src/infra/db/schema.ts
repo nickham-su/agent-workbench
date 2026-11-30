@@ -6,7 +6,7 @@ import {
 import type { Db } from "./db.js";
 import { initialAgentSessionTabVisible } from "./agent-session-tab-state.js";
 import {
-  AGENT_QUEUE_DOMAIN_TABLES, LEGACY_AGENT_QUEUE_DOMAIN_TABLES, AGENT_QUEUE_INDEPENDENT_TABLES, ADD_INTERACTIVE_QUEUE_COLUMN,
+  AGENT_QUEUE_DOMAIN_TABLES, LEGACY_AGENT_QUEUE_DOMAIN_TABLES, AGENT_QUEUE_INDEPENDENT_TABLES, AGENT_QUEUE_REQUIRED_INDEPENDENT_TABLES, ADD_INTERACTIVE_QUEUE_COLUMN,
   createAgentQueueDomainSchema, upgradeAgentQueueBufferSchema, upgradeAgentInputHistorySchema, ensureAgentQueueIndependentSchema, hasAgentQueueIndependentSchema
 } from "./agent-queue-schema.js";
 
@@ -958,7 +958,7 @@ function classifyAgentSchema(db: Db): AgentSchemaClassification {
     const expectedTables = version >= 28 ? TARGET_AGENT_TABLES : version >= 26 ? LEGACY_QUEUE_AGENT_TABLES : V25_AGENT_TABLES;
     if (names.size !== expectedTables.size || [...names].some(name => !expectedTables.has(name))) return "unsupported";
     if (version < 23) return "rebuildable";
-    if (version >= 26 && AGENT_QUEUE_INDEPENDENT_TABLES.some(table => !tableExists(db, table))) return "unsupported";
+    if (version >= 26 && AGENT_QUEUE_REQUIRED_INDEPENDENT_TABLES.some(table => !tableExists(db, table))) return "unsupported";
     const columns = version === 23 ? V23_AGENT_TABLE_COLUMNS : version === 24 ? V24_AGENT_TABLE_COLUMNS : version === 25 ? V25_AGENT_TABLE_COLUMNS : version >= 29 ? TARGET_AGENT_TABLE_COLUMNS : V28_AGENT_TABLE_COLUMNS;
     const expectedColumns = [...expectedTables].every((table) =>
       !columns[table] || hasExactColumns(db, table, columns[table]!)

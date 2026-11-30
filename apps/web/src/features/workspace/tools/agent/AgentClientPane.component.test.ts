@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test, { afterEach } from "node:test";
 import type { AxiosResponse, InternalAxiosRequestConfig } from "axios";
 import type { AgentMessage, AgentMessageSessionRunState, AgentMessageQueueSnapshot } from "@agent-workbench/shared";
+import { AGENT_QUEUE_RUNTIME_GENERATION_HEADER } from "@agent-workbench/shared";
+import type { AgentMessageQueuePollSnapshot } from "@/shared/api/agentMessageQueueApi";
 import type { AgentSessionAgentModelState } from "@agent-workbench/shared/internal-contracts/agent-api-session";
 import DOMPurify from "dompurify";
 import { computed, defineComponent, h, KeepAlive, ref, type ComputedRef } from "vue";
@@ -198,7 +200,7 @@ function mountPane(options?: {
   sessionReady?: boolean;
   modelValue?: string;
   initialDraft?: string;
-  initialQueue?: AgentMessageQueueSnapshot | null;
+  initialQueue?: AgentMessageQueuePollSnapshot | null;
   ensureSession?: (sessionId: string) => Promise<string>;
   forkSession?: (request: { fromSessionId: string; fromMessageId: string }) => Promise<import("@agent-workbench/shared").AgentSessionRecord>;
   contextLocale?: "zh-CN" | "en-US";
@@ -248,7 +250,7 @@ function mountPane(options?: {
       },
     } : { ...createMountGlobal(statusStore, options?.contextLocale), stubs: { ...componentStubs, ...(options?.renderRealModal ? { "a-modal": false } : {}) }, components: options?.renderRealTextarea ? { ATextarea: Input.TextArea } : {}, provide: { ...createMountGlobal(statusStore).provide, ...(options?.metadataReadContext ? { [agentSessionMetadataReadContextKey as symbol]: options.metadataReadContext } : {}) } },
   });
-  if (options?.initialQueue !== null) (wrapper.vm as any).queue.apply(options?.initialQueue ?? queueSnapshot());
+  if (options?.initialQueue !== null) (wrapper.vm as any).queue.apply(options?.initialQueue ?? { ...queueSnapshot(), runtimeGeneration: "runtime-fixture" });
   return {
     wrapper,
     runState,
@@ -285,10 +287,10 @@ function mockContextRequests(options?: { autoTimeline?: boolean }) {
   };
   return {
     requests,
-    respond(index: number, data: unknown) {
+    respond(index: number, data: unknown, headers: AxiosResponse["headers"] = {}) {
       const request = requests[index];
       assert.ok(request);
-      request.reply.resolve({ config: request.config, data, status: 200, statusText: "OK", headers: {} });
+      request.reply.resolve({ config: request.config, data, status: 200, statusText: "OK", headers });
     },
     reject(index: number, error: unknown) {
       assert.ok(requests[index]); requests[index]!.reply.reject(error);
@@ -2581,6 +2583,86 @@ for (const control of ["clear", "stop"] as const) test(`${control} 失败：清�
     assert.equal(vm.queue.unknownStop.value, false);
     assert.equal(vm.draft, "keep draft");
   } finally { wrapper.unmount(); http.restore(); }
+});
+
+for (const retryInFlight of [false, true]) test(`runtime 换代丢弃未知 Stop（旧重试在途=${retryInFlight}）而同代 quiescent 不丢弃`, async () => {
+  const http = mockContextRequests({ autoTimeline: true });
+  const id = "session-a";
+  const oldQueue: AgentMessageQueuePollSnapshot = { ...queueSnapshot(id), runtimeGeneration: "runtime-old",
+    stop: { state: "quiescent", unresolvedOperationCount: 0, unresolvedTargetCount: 0, code: null } };
+  const newQueue: AgentMessageQueuePollSnapshot = { ...oldQueue, runtimeGeneration: "runtime-new" };
+  const runState = baseRunState({ sessionId: id, status: "running", activeRunId: "replacement-run" });
+  const { wrapper } = mountPane({ sessionReady: true, runState, initialQueue: oldQueue, initialDraft: "inspect old work",
+    active: true, contextLocale: "zh-CN", renderRealTextarea: true, renderRealModal: true });
+  const vm = wrapper.vm as any;
+  const indexOf = async (suffix: string, after = -1) => {
+    for (let i = 0; i < 30; i++) {
+      const index = http.requests.findIndex((request, at) => at > after && request.config.url?.endsWith(suffix));
+      if (index >= 0) return index;
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    throw new Error(`No request matched ${suffix}`);
+  };
+  const poll = async ({ runtimeGeneration, ...snapshot }: AgentMessageQueuePollSnapshot) => {
+    const after = http.requests.length - 1;
+    const refreshed = vm.queue.refresh();
+    http.respond(await indexOf("/message-queue", after), snapshot, { [AGENT_QUEUE_RUNTIME_GENERATION_HEADER]: runtimeGeneration });
+    await refreshed;
+    await flushQueueUi();
+  };
+  const stopReply = (operationId: string, { runtimeGeneration: _, ...queue }: AgentMessageQueuePollSnapshot) => ({
+    stopOperation: { operationId, acceptedQueueVersion: queue.queueVersion, targetCount: 0 }, queue,
+  });
+  try {
+    await wrapper.get("textarea").trigger("keydown", { key: "Escape" });
+    const firstIndex = await indexOf("/stop");
+    const first = JSON.parse(String(http.requests[firstIndex]!.config.data));
+    assert.equal(first.runtimeGeneration, oldQueue.runtimeGeneration);
+    http.reject(firstIndex, new Error("Stop response lost")); await flushQueueUi();
+    const oldRetry = queueDialogButton("重试原停止操作");
+    await poll(oldQueue);
+    assert.equal(vm.queue.unknownStop.value, true);
+    assert.equal(queueDialogButton("重试原停止操作"), oldRetry);
+    let retry: number | undefined;
+    if (retryInFlight) {
+      oldRetry.click();
+      retry = await indexOf("/stop", firstIndex);
+      assert.deepEqual(JSON.parse(String(http.requests[retry]!.config.data)), first);
+    }
+    await poll(newQueue);
+    assert.equal(vm.queue.unknownStop.value, false);
+    assert.equal(vm.queue.busy.value, false);
+    vm.queue.apply({ ...oldQueue, queueVersion: newQueue.queueVersion + 1 });
+    assert.equal(vm.queue.snapshot.value.runtimeGeneration, newQueue.runtimeGeneration, "an old action/retained handoff cannot rewind runtime identity");
+    assert.equal(vm.queue.snapshot.value.queueVersion, newQueue.queueVersion);
+    const count = http.requests.filter(r => r.config.url?.endsWith("/stop")).length;
+    oldRetry.click(); await flushQueueUi();
+    assert.equal(http.requests.filter(r => r.config.url?.endsWith("/stop")).length, count, "stale dialog button cannot send");
+    if (retry !== undefined) {
+      await wrapper.get("textarea").trigger("keydown", { key: "Escape" });
+      const newer = await indexOf("/stop", retry);
+      const newOperation = JSON.parse(String(http.requests[newer]!.config.data));
+      assert.notEqual(newOperation.operationId, first.operationId);
+      assert.equal(newOperation.runtimeGeneration, newQueue.runtimeGeneration);
+      http.respond(retry, stopReply(first.operationId, oldQueue)); await flushQueueUi();
+      assert.equal(vm.queue.stopAttempt.value.operationId, newOperation.operationId);
+      assert.equal(vm.queue.snapshot.value.runtimeGeneration, newQueue.runtimeGeneration);
+      http.respond(newer, stopReply(newOperation.operationId, newQueue)); await flushQueueUi();
+    }
+    runState.status = "idle"; runState.activeRunId = null;
+    await nextTick();
+    const send = vm.onSend();
+    const receipt = await indexOf("/receipts");
+    const payload = sendPayload(http.requests[receipt]!.config);
+    assert.equal(payload.text, "inspect old work");
+    const { runtimeGeneration: _, ...queue } = newQueue;
+    http.respond(receipt, { ...injectedReceipt(`explicit-inspection-${retryInFlight}`, id), queue });
+    await send;
+  } finally {
+    if (vm.queue.unknownStop.value) await poll({ ...newQueue, runtimeGeneration: "runtime-cleanup" });
+    panePendingRuns(wrapper).remove({ workspaceId: "ws-a", sessionId: id, runKind: "user", runId: `explicit-inspection-${retryInFlight}` });
+    forgetTestSubmission(vm); wrapper.unmount(); http.restore();
+  }
 });
 
 for (const change of ["session", "inactive", "unmount"] as const) test(`恢复弹窗的旧按钮在 ${change} 后失效`, async () => {

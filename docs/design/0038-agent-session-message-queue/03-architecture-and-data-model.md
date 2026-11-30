@@ -335,7 +335,8 @@ create index idx_agent_stop_target_instance
 - **S3实施调整**：OS boot ID／process start identity改为离线核验可记录的增强证据，而非声称生产已采集的必填字段。本次单managed runtime内，独立UUID＋spawnNonce＋原ChildProcess句柄已足以关联在线真实退出，无需额外OS读取。API重启丢失原观察能力且无已提交证明时保持unknown；缺少OS字段、新PID或PID不存在均不能自动解除屏障。
 - ChildLifetime对**该ChildProcess对象**的真实exit事件生成exit_proof_id，持久child_exit证据（原实例UUID、owner API UUID、原进程身份、exit code/signal、观察时间），提交后才能作为解除屏障证据。若先崩溃未落盘，恢复不能猜测该证据存在。failed spawn且从未ready／admit可按未执行处理，不捏造exit。
 - fallback每次API生命周期生成新UUID和同样实例行；pre-listen不收敛Run／queued工具且admission关闭，真实onListen执行统一恢复；Worker在可信ready后恢复。正常关闭停止准入和推进，最多等待本地drain 1秒；超时将实例／屏障保留unknown，不出local_shutdown。只有全部受跟踪本地Runner finally完成后才持久local_shutdown证明。API退出本身、重启后新UUID不是旧fallback退出证明。
-- API重启只信已提交证明；新ready、健康、PID不存在、端口变化或analytics快照均不能代替。能认证访问原UUID实例时可重复精确RPC；不能确认原实例时保持unknown。启动恢复发现旧未retired admission而无覆盖屏障时，也按同一固定目标事务补记恢复Stop（reason=startup_recovery，先查覆盖再建，持久operationId重放），不能只标DB失败后允许resume；不自动续跑。
+- API重启或受管Worker替换时，先为旧的未retired admission补记固定目标的恢复Stop，再收尾旧Run和工具历史，持久记录旧实例已因重启逻辑退役。该记录只解除旧目标的会话阻塞：同一Stop中的当前实例目标仍按原规则阻塞，用户必须显式发起新Run，不自动续跑。新ready、PID不存在等均不是物理退出证据；仍保留原Stop目标、真实证据要求和工作区删除保护，证据缺失不影响原会话用于排查。
+- 逻辑退役记录保存在独立表 `agent_runtime_restart_retirement`，不填 `exit_proof_*`；旧 Stop 的物理 `pending/unknown` 和精确目标仍保留，物理删除工作区仍需原规则的退出证据（含独立 Git 租约保护）。新 Stop 不重复复制已逻辑退役的旧目标。旧版本严格校验表名单：启动新版创建此表前请备份 DataDir/SQLite；回滚旧版需恢复升级前的备份，不要手工删除运行证据表。
 - 离线退路：停用API准入／后台推进，取得DataDir及相关Workspace排他维护权并备份；核对原实例持久身份。若原实例仍在，用可信握手核对UUID与进程启动身份，持有该进程的稳定OS句柄并由操作员显式停止、观察真实退出；或使用原观察者已持久留下的可信退出凭证。维护事务严格校验原身份JSON形状及与原持久身份完全一致，保存maintenanceId、observer、exclusiveMaintenance、verification及观察时间为offline_exit，再逐屏障匹配。不能只凭PID不存在／新generation写证明；缺少可核验证据就继续unknown，向用户说明需诊断，不提供在线force-resume。本次不新增常驻进程监督框架，也不自动执行维护／杀进程。
 
 ### 原子admission与固定cascade
@@ -351,7 +352,7 @@ create index idx_agent_stop_target_instance
 
 - 采用04新增精确cancel-and-wait；先在指定实例为固定Run安装**整个实例生命周期保留**的tombstone，再按runId移除queued、abort精确controller并等待root/nested finally。新增runId级跟踪注册表覆盖nested，不复用仅主队列activeRunIds作为全集；不得按Session重选当前执行或清除该Session所有queue。
 - quiescent仅指目标已无queued/running/controller/nested、进行中的登记或可继续调度／写回的Runner任务；所有相关异步写回必须受追踪并settle或fence拒绝后才出证。不能因某一瞬间不存在就确认，必须先关闭迟到enqueue窗口。
-- 每个barrier固定按实例分组请求；单API调解按不可变(workspaceId,rootSessionId,operationId)游标轮转，每轮最多32项／1秒、每root Session至多一组；实例组也轮转，失败按500ms至30秒有界指数退避，旧unknown不占死首页。内存游标重启归零只影响重试顺序，不改变持久目标和证据。持久pending表示尚待确认，首次可能还未发RPC；RPC返回pending必须已安装tombstone但目标尚未退出。unknown是传输／超时／实例或协议不确定。后台仅扫描未解除项，以有界退避重试**同operationId、同原实例、同固定targets/hash**；每Session每轮至多一组，失败安全枚举日志且不忙轮询。公开旧Stop重试只读重放，不承担重发取消责任。
+- 每个barrier固定按实例分组请求；单API调解按不可变(workspaceId,rootSessionId,operationId)游标轮转，每轮最多32项／1秒、每root Session至多一组；实例组也轮转，失败按500ms至30秒有界指数退避，旧unknown不占死首页。内存游标重启归零只影响重试顺序，不改变持久目标和证据。持久pending表示尚待确认，首次可能还未发RPC；RPC返回pending必须已安装tombstone但目标尚未退出。unknown是传输／超时／实例或协议不确定。后台仅扫描仍阻塞会话的未解除项，以有界退避重试**同operationId、同原实例、同固定targets/hash**；每Session每轮至多一组，失败安全枚举日志且不忙轮询。同代公开 Stop 重试只读重放，不承担重发取消责任；带旧代次的公开 Stop 请求在换代后直接拒绝。
 - 响应丢失不算成功；重复RPC先核对相同参数，重用tombstone并重新观察同目标。只有匹配operation、实例、固定集合hash的quiescent，或该实例持久真实exit证明经本条barrier/targets独立匹配，才能事务标target quiescent并保留证据；所有目标已确认才标barrier quiescent。部分确认不允许解除整个屏障，quiescent证据不可被迟到pending/unknown覆盖。
 - 所有相关屏障解除只是取消阻塞，control仍paused，不自动active或启动queued；queueVersion在可见屏障状态变化时，对root及固定target涉及的全部Session控制行各递增一次，保证聚合快照同版本内容一致。证据复制／重试计数等不改变快照的更新不必增版本。新resume仍须新版本CAS、无有效／待收敛Run及原有工具安全检查。
 - pending/unknown期间，对root及target Session的运行／历史变更入口统一事务围栏：resume、abandon、自动推进、旧messages／runs/trigger、scheduled、nested创建、revert、fork、手动压缩、设置可见性等修改均拒绝；受理新queued、取消queued、只读及Stop幂等／新Stop允许。仅匹配的fenced终态清理、证据／屏障调解和删除围栏收紧可写，不能借内部入口创建执行或改写历史。Workspace删除不得清除证据、释放lease或绕过该屏障。
